@@ -1,0 +1,131 @@
+/// Zero-allocation error taxonomy (`ProxyError`) and checked slice helpers
+/// for HAProxy PROXY Protocol v1 (text) and v2 (binary).
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation parsers,
+/// iterators, and writers stay completely heap-free on all paths.
+namespace proxy_protocol
+
+/// All recoverable parsing, validation, and encoding errors for HAProxy PROXY Protocol v1 & v2.
+@derive(Copy, Eq, Show)
+pub enum ProxyError {
+    /// Input buffer ended cleanly mid-header; retrying with more bytes may succeed.
+    Incomplete { pub needed: u64, pub available: u64 }
+    /// Input does not begin with a valid v1 `"PROXY "` or v2 12-byte binary signature.
+    InvalidSignature
+    /// Binary v2 header carried a version nibble other than `2`.
+    InvalidVersion { pub raw: u8 }
+    /// Binary v2 header carried a command nibble other than `0` (LOCAL) or `1` (PROXY).
+    InvalidCommand { pub raw: u8 }
+    /// Text v1 header carried a protocol token other than `TCP4`, `TCP6`, or `UNKNOWN`.
+    InvalidProtocol
+    /// Binary v2 header carried an address family nibble outside `0..=3`.
+    InvalidAddressFamily { pub raw: u8 }
+    /// Binary v2 header carried a transport protocol nibble outside `0..=2`.
+    InvalidTransportProtocol { pub raw: u8 }
+    /// Invalid IPv4/IPv6 text syntax (v1) or binary address section shorter than address family requires (v2).
+    InvalidAddress
+    /// Invalid TCP port in v1 text header (empty, leading zero, non-digit, or `> 65535`).
+    InvalidPort
+    /// Text v1 header had malformed termination (lone `\n`, `\r` without `\n`, or trailing/extra tokens).
+    InvalidSuffix
+    /// Text v1 header contained invalid UTF-8 bytes.
+    InvalidUtf8
+    /// Text v1 header exceeded the strict 107-byte protocol maximum.
+    HeaderTooLong { pub len: u64, pub max: u64 }
+    /// Binary v2 TLV (or SSL sub-TLV / cloud vendor TLV) had malformed framing, leftover bytes, or invalid length.
+    InvalidTlv { pub tlv_type: u8, pub declared_len: u16, pub available: u64 }
+    /// Binary v2 `PP2_TYPE_CRC32C` checksum did not match Castagnoli CRC-32C over the header.
+    Crc32cMismatch { pub expected: u32, pub actual: u32 }
+    /// Caller-provided destination slice was too small for serialization.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Binary v2 payload or TLV value length exceeded `u16::MAX` (`65535` bytes).
+    PayloadTooLong { pub len: u64 }
+    /// Writer received invalid arguments or was called in an invalid state.
+    InvalidWriterInput
+}
+
+/// Returns `true` if `err` represents an incomplete/partial header that may succeed with more bytes.
+@inline(always)
+pub fn ProxyError.is_incomplete(err: ProxyError) -> bool {
+    err is .Incomplete { .. }
+}
+
+/// Returns `true` if `err` is terminal (retrying with additional bytes cannot make this header valid).
+@inline(always)
+pub fn ProxyError.is_terminal(err: ProxyError) -> bool {
+    !(err is .Incomplete { .. })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Slice Store, Copy & Fill Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { ProxyError } {
+    if b > std.u64.MAX - a {
+        fail .PayloadTooLong { len: std.u64.MAX }
+    }
+    a + b
+}
+
+@inline(always)
+pub fn store_u16_be_slice(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = (v >> 8u16).to_u8()
+    dst[at + 1u64] = (v & 0xFFu16).to_u8()
+}
+
+@inline(always)
+pub fn store_u32_be_slice(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = ((v >> 24u32) & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+@inline(always)
+pub fn store_u32_le_slice(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@inline(always)
+pub fn store_u64_be_slice(mut dst: [u8], at: u64, v: u64) {
+    dst[at] = ((v >> 56u64) & 0xFFu64).to_u8()
+    dst[at + 1u64] = ((v >> 48u64) & 0xFFu64).to_u8()
+    dst[at + 2u64] = ((v >> 40u64) & 0xFFu64).to_u8()
+    dst[at + 3u64] = ((v >> 32u64) & 0xFFu64).to_u8()
+    dst[at + 4u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    dst[at + 5u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    dst[at + 6u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    dst[at + 7u64] = (v & 0xFFu64).to_u8()
+}
+
+@inline(always)
+pub fn slice_copy(mut dst: [u8], at: u64, src: [u8]) {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+}
+
+@inline(always)
+pub fn slice_zero(mut dst: [u8], at: u64, len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        dst[at + i] = 0u8
+        i += 1u64
+    }
+}
+
+@inline(always)
+pub fn slice_reserve(dst_len: u64, pos: u64, need: u64) -> u64 fails { ProxyError } {
+    let end: u64 = checked_add_u64(pos, need)?
+    if end > dst_len {
+        fail .BufferTooSmall { needed: end, available: dst_len }
+    }
+    end
+}

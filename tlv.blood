@@ -1,0 +1,523 @@
+/// HAProxy PROXY Protocol v2 TLV types, zero-allocation iterators (`TlvIter`, `SslSubTlvIter`),
+/// `PP2_TYPE_SSL` view, cloud vendor extensions (AWS VPC Endpoint, Azure Private Link, GCP PSC),
+/// and Castagnoli CRC-32C checksum computation (`std.hash.crc32c_from`).
+namespace proxy_protocol
+
+/// Minimum byte length of any v2 TLV header (`1` byte type + `2` bytes big-endian length).
+pub const V2_MIN_TLV_LEN: u64 = 3u64
+
+// ---------------------------------------------------------------------------
+// Official HAProxy PROXY Protocol v2 TLV Type Codes
+// ---------------------------------------------------------------------------
+
+/// Application-Layer Protocol Negotiation (`ALPN`, e.g. `"h2"`, `"http/1.1"`).
+pub const PP2_TYPE_ALPN: u8 = 0x01u8
+/// Host name value passed by the client (e.g. TLS SNI / HTTP authority).
+pub const PP2_TYPE_AUTHORITY: u8 = 0x02u8
+/// 32-bit Castagnoli CRC-32C checksum (4 bytes BE) over the entire v2 header with CRC value zeroed.
+pub const PP2_TYPE_CRC32C: u8 = 0x03u8
+/// No-operation padding TLV (used for alignment; contents ignored).
+pub const PP2_TYPE_NOOP: u8 = 0x04u8
+/// Connection unique identifier (up to 128 bytes opaque sequence).
+pub const PP2_TYPE_UNIQUE_ID: u8 = 0x05u8
+
+/// TLS/SSL metadata container (`client: u8`, `verify: u32_be`, followed by nested SSL sub-TLVs).
+pub const PP2_TYPE_SSL: u8 = 0x20u8
+/// SSL/TLS protocol version string sub-TLV (e.g. `"TLSv1.3"`).
+pub const PP2_TYPE_SSL_VERSION: u8 = 0x21u8
+/// Client certificate Common Name (`CN`) UTF-8 string sub-TLV.
+pub const PP2_TYPE_SSL_CN: u8 = 0x22u8
+/// Negotiated SSL/TLS cipher suite string sub-TLV (e.g. `"TLS_AES_256_GCM_SHA384"`).
+pub const PP2_TYPE_SSL_CIPHER: u8 = 0x23u8
+/// Client certificate signature algorithm string sub-TLV (e.g. `"SHA256"`).
+pub const PP2_TYPE_SSL_SIG_ALG: u8 = 0x24u8
+/// Client certificate public key algorithm string sub-TLV (e.g. `"RSA2048"`).
+pub const PP2_TYPE_SSL_KEY_ALG: u8 = 0x25u8
+/// Negotiated TLS key exchange group sub-TLV (HAProxy 2.9+, e.g. `"X25519"`).
+pub const PP2_TYPE_SSL_GROUP: u8 = 0x26u8
+/// Negotiated TLS signature scheme sub-TLV (HAProxy 2.9+, e.g. `"rsa_pss_rsae_sha256"`).
+pub const PP2_TYPE_SSL_SIG_SCHEME: u8 = 0x27u8
+
+/// Linux network namespace name ASCII string.
+pub const PP2_TYPE_NETNS: u8 = 0x30u8
+
+// ---------------------------------------------------------------------------
+// Cloud Vendor Extension TLV Type Codes
+// ---------------------------------------------------------------------------
+
+/// Google Cloud Private Service Connect (PSC): 8-byte big-endian `u64` PSC Connection ID.
+pub const PP2_TYPE_GCP: u8 = 0xE0u8
+
+/// Amazon Web Services NLB / PrivateLink vendor TLV (`subtype: u8` + payload).
+pub const PP2_TYPE_AWS: u8 = 0xEAu8
+/// AWS subtype `0x01`: VPC Endpoint ID ASCII string (e.g. `"vpce-0123456789abcdef0"`).
+pub const PP2_SUBTYPE_AWS_VPCE_ID: u8 = 0x01u8
+
+/// Microsoft Azure Private Link Service vendor TLV (`subtype: u8` + 4-byte LE `u32` LinkID).
+pub const PP2_TYPE_AZURE: u8 = 0xEEu8
+/// Azure subtype `0x01`: Private Endpoint LinkID (`u32` little-endian).
+pub const PP2_SUBTYPE_AZURE_PRIVATEENDPOINT_LINKID: u8 = 0x01u8
+
+// ---------------------------------------------------------------------------
+// PP2_TYPE_SSL Client Bitflags
+// ---------------------------------------------------------------------------
+
+/// Client connected over SSL/TLS (`0x01`).
+pub const PP2_CLIENT_SSL: u8 = 0x01u8
+/// Client provided a certificate over the current connection (`0x02`).
+pub const PP2_CLIENT_CERT_CONN: u8 = 0x02u8
+/// Client provided a certificate at least once over the TLS session (`0x04`).
+pub const PP2_CLIENT_CERT_SESS: u8 = 0x04u8
+
+/// Returns a human-readable symbolic name for an official or cloud vendor TLV type code.
+pub fn tlv_type_name(tlv_type: u8) -> str {
+    match tlv_type {
+        PP2_TYPE_ALPN => "PP2_TYPE_ALPN",
+        PP2_TYPE_AUTHORITY => "PP2_TYPE_AUTHORITY",
+        PP2_TYPE_CRC32C => "PP2_TYPE_CRC32C",
+        PP2_TYPE_NOOP => "PP2_TYPE_NOOP",
+        PP2_TYPE_UNIQUE_ID => "PP2_TYPE_UNIQUE_ID",
+        PP2_TYPE_SSL => "PP2_TYPE_SSL",
+        PP2_TYPE_SSL_VERSION => "PP2_TYPE_SSL_VERSION",
+        PP2_TYPE_SSL_CN => "PP2_TYPE_SSL_CN",
+        PP2_TYPE_SSL_CIPHER => "PP2_TYPE_SSL_CIPHER",
+        PP2_TYPE_SSL_SIG_ALG => "PP2_TYPE_SSL_SIG_ALG",
+        PP2_TYPE_SSL_KEY_ALG => "PP2_TYPE_SSL_KEY_ALG",
+        PP2_TYPE_SSL_GROUP => "PP2_TYPE_SSL_GROUP",
+        PP2_TYPE_SSL_SIG_SCHEME => "PP2_TYPE_SSL_SIG_SCHEME",
+        PP2_TYPE_NETNS => "PP2_TYPE_NETNS",
+        PP2_TYPE_GCP => "PP2_TYPE_GCP",
+        PP2_TYPE_AWS => "PP2_TYPE_AWS",
+        PP2_TYPE_AZURE => "PP2_TYPE_AZURE",
+        _ => "PP2_TYPE_UNKNOWN",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Castagnoli CRC-32C Verification Over Full V2 Header
+// ---------------------------------------------------------------------------
+
+/// Computes the HAProxy PROXY Protocol v2 Castagnoli CRC-32C checksum over `raw_header`
+/// treating the 4 bytes at `crc_value_offset..crc_value_offset + 4` as `0x00000000`.
+///
+/// Uses Blood's pure slicing-by-16 `std.hash.crc32c_from` with zero heap allocations
+/// and without mutating `raw_header`.
+@inline
+pub fn compute_v2_crc32c(raw_header: [u8], crc_value_offset: u64) -> u32 fails { ProxyError } {
+    let n: u64 = raw_header.len()
+    if crc_value_offset > n || n - crc_value_offset < 4u64 {
+        fail .InvalidTlv {
+            tlv_type: PP2_TYPE_CRC32C,
+            declared_len: 4u16,
+            available: if crc_value_offset <= n { n - crc_value_offset } else { 0u64 },
+        }
+    }
+    let zeros: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let c1: u32 = std.hash.crc32c_from(0u32, raw_header[0u64..crc_value_offset])
+    let c2: u32 = std.hash.crc32c_from(c1, zeros)
+    std.hash.crc32c_from(c2, raw_header[crc_value_offset + 4u64..n])
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Top-Level TLV View & Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a single PROXY Protocol v2 TLV entry.
+@derive(Copy)
+pub struct TlvView {
+    /// 1-byte TLV type identifier (`PP2_TYPE_*`).
+    pub tlv_type: u8
+    /// Zero-copy slice of the TLV value payload (`value.len() <= 65535`).
+    pub value: [u8]
+    /// Byte offset of this TLV's 3-byte header within the parent header's TLV section.
+    pub offset_in_tlv_section: u64
+}
+
+/// Zero-allocation iterator over the TLV section of a PROXY Protocol v2 header.
+@derive(Copy)
+pub struct TlvIter {
+    priv bytes: [u8]
+    priv pos: u64
+}
+
+/// Constructs a `TlvIter` directly over a raw TLV byte slice.
+@inline(always)
+pub fn TlvIter.new(tlv_bytes: [u8]) -> TlvIter from { tlv_bytes } {
+    TlvIter { bytes: tlv_bytes, pos: 0u64 }
+}
+
+/// Returns `true` when all TLV bytes have been consumed.
+@inline(always)
+pub fn TlvIter.is_empty(it: TlvIter) -> bool {
+    it.pos >= it.bytes.len()
+}
+
+/// Returns the unread tail of the TLV section.
+@inline(always)
+pub fn TlvIter.remaining(it: TlvIter) -> [u8] from { it } {
+    it.bytes[it.pos..it.bytes.len()]
+}
+
+/// Decodes the next TLV entry, failing with `ProxyError.InvalidTlv` on truncated headers/values.
+@inline(always)
+pub fn TlvIter.next(mut it: TlvIter) -> Option<TlvView> from { it } fails { ProxyError } {
+    let total: u64 = it.bytes.len()
+    if it.pos >= total {
+        return .None
+    }
+    let rem: u64 = total - it.pos
+    if rem < V2_MIN_TLV_LEN {
+        let t: u8 = it.bytes[it.pos]
+        it.pos = total
+        fail .InvalidTlv { tlv_type: t, declared_len: 0u16, available: rem }
+    }
+    let start: u64 = it.pos
+    let t: u8 = it.bytes[start]
+    let vlen_u16: u16 = std.bytes.load_u16_be(it.bytes, start + 1u64)
+    let vlen: u64 = vlen_u16.to_u64()
+    if vlen > rem - V2_MIN_TLV_LEN {
+        it.pos = total
+        fail .InvalidTlv {
+            tlv_type: t,
+            declared_len: vlen_u16,
+            available: rem - V2_MIN_TLV_LEN,
+        }
+    }
+    let val_start: u64 = start + V2_MIN_TLV_LEN
+    let val_end: u64 = val_start + vlen
+    it.pos = val_end
+    .Some(TlvView {
+        tlv_type: t,
+        value: it.bytes[val_start..val_end],
+        offset_in_tlv_section: start,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// PP2_TYPE_SSL (0x20) & Nested SslSubTlvIter
+// ---------------------------------------------------------------------------
+
+/// Typed kind of a nested SSL sub-TLV inside `PP2_TYPE_SSL (0x20)`.
+@derive(Copy, Eq, Show)
+pub enum SslSubTlvKind {
+    Version
+    CommonName
+    Cipher
+    SignatureAlgorithm
+    KeyAlgorithm
+    Group
+    SignatureScheme
+    Unknown { pub raw: u8 }
+}
+
+/// Maps a raw SSL sub-TLV type byte to `SslSubTlvKind`.
+@inline(always)
+pub fn SslSubTlvKind.from_byte(raw: u8) -> SslSubTlvKind {
+    match raw {
+        PP2_TYPE_SSL_VERSION => .Version,
+        PP2_TYPE_SSL_CN => .CommonName,
+        PP2_TYPE_SSL_CIPHER => .Cipher,
+        PP2_TYPE_SSL_SIG_ALG => .SignatureAlgorithm,
+        PP2_TYPE_SSL_KEY_ALG => .KeyAlgorithm,
+        PP2_TYPE_SSL_GROUP => .Group,
+        PP2_TYPE_SSL_SIG_SCHEME => .SignatureScheme,
+        _ => .Unknown { raw: raw },
+    }
+}
+
+/// Maps an `SslSubTlvKind` back to its wire type byte.
+@inline(always)
+pub fn SslSubTlvKind.to_byte(k: SslSubTlvKind) -> u8 {
+    match k {
+        .Version => PP2_TYPE_SSL_VERSION,
+        .CommonName => PP2_TYPE_SSL_CN,
+        .Cipher => PP2_TYPE_SSL_CIPHER,
+        .SignatureAlgorithm => PP2_TYPE_SSL_SIG_ALG,
+        .KeyAlgorithm => PP2_TYPE_SSL_KEY_ALG,
+        .Group => PP2_TYPE_SSL_GROUP,
+        .SignatureScheme => PP2_TYPE_SSL_SIG_SCHEME,
+        .Unknown { raw } => raw,
+    }
+}
+
+/// Zero-allocation view of a nested sub-TLV inside `PP2_TYPE_SSL`.
+@derive(Copy)
+pub struct SslSubTlvView {
+    pub kind: SslSubTlvKind
+    pub raw_type: u8
+    pub value: [u8]
+}
+
+/// Zero-allocation iterator over the nested sub-TLVs inside `PP2_TYPE_SSL`.
+@derive(Copy)
+pub struct SslSubTlvIter {
+    priv inner: TlvIter
+}
+
+/// Decodes the next nested SSL sub-TLV.
+@inline(always)
+pub fn SslSubTlvIter.next(mut it: SslSubTlvIter) -> Option<SslSubTlvView> from { it } fails { ProxyError } {
+    let .Some(tlv) = it.inner.next()? else { return .None }
+    .Some(SslSubTlvView {
+        kind: SslSubTlvKind.from_byte(tlv.tlv_type),
+        raw_type: tlv.tlv_type,
+        value: tlv.value,
+    })
+}
+
+/// Zero-allocation view of a `PP2_TYPE_SSL (0x20)` TLV payload.
+@derive(Copy)
+pub struct SslTlvView {
+    /// Bitmask of `PP2_CLIENT_SSL` (`0x01`), `PP2_CLIENT_CERT_CONN` (`0x02`), `PP2_CLIENT_CERT_SESS` (`0x04`).
+    pub client_flags: u8
+    /// TLS client certificate verification result (`0` means verified).
+    pub verify: u32
+    /// Raw bytes of nested SSL sub-TLVs (`0x21`..`0x27`).
+    pub sub_tlvs_bytes: [u8]
+}
+
+/// Parses a `PP2_TYPE_SSL` value slice (`len >= 5`: 1B `client_flags` + 4B BE `verify` + sub-TLVs).
+pub fn SslTlvView.parse(value: [u8]) -> SslTlvView from { value } fails { ProxyError } {
+    let n: u64 = value.len()
+    if n < 5u64 {
+        fail .InvalidTlv {
+            tlv_type: PP2_TYPE_SSL,
+            declared_len: n.to_u16(),
+            available: n,
+        }
+    }
+    SslTlvView {
+        client_flags: value[0u64],
+        verify: std.bytes.load_u32_be(value, 1u64),
+        sub_tlvs_bytes: value[5u64..n],
+    }
+}
+
+/// Returns `true` if `PP2_CLIENT_SSL` (`0x01`) is set.
+@inline(always)
+pub fn SslTlvView.has_ssl(s: SslTlvView) -> bool {
+    (s.client_flags & PP2_CLIENT_SSL) != 0u8
+}
+
+/// Returns `true` if `PP2_CLIENT_CERT_CONN` (`0x02`) is set.
+@inline(always)
+pub fn SslTlvView.has_cert_conn(s: SslTlvView) -> bool {
+    (s.client_flags & PP2_CLIENT_CERT_CONN) != 0u8
+}
+
+/// Returns `true` if `PP2_CLIENT_CERT_SESS` (`0x04`) is set.
+@inline(always)
+pub fn SslTlvView.has_cert_sess(s: SslTlvView) -> bool {
+    (s.client_flags & PP2_CLIENT_CERT_SESS) != 0u8
+}
+
+/// Returns `true` if `verify == 0` (certificate verified without error per HAProxy spec).
+@inline(always)
+pub fn SslTlvView.is_verified(s: SslTlvView) -> bool {
+    s.verify == 0u32
+}
+
+/// Returns a zero-allocation iterator over the nested SSL sub-TLVs.
+@inline(always)
+pub fn SslTlvView.sub_tlvs(s: SslTlvView) -> SslSubTlvIter from { s } {
+    SslSubTlvIter { inner: TlvIter.new(s.sub_tlvs_bytes) }
+}
+
+/// Scans `bytes` for the first TLV matching `target_type` (zero-alloc, borrows directly from `bytes`).
+pub fn find_raw_tlv(bytes: [u8], target_type: u8) -> Option<TlvView> from { bytes } fails { ProxyError } {
+    let total: u64 = bytes.len()
+    let pos: u64 = 0u64
+    while pos < total {
+        let rem: u64 = total - pos
+        if rem < V2_MIN_TLV_LEN {
+            fail .InvalidTlv { tlv_type: bytes[pos], declared_len: 0u16, available: rem }
+        }
+        let t: u8 = bytes[pos]
+        let vlen_u16: u16 = std.bytes.load_u16_be(bytes, pos + 1u64)
+        let vlen: u64 = vlen_u16.to_u64()
+        if vlen > rem - V2_MIN_TLV_LEN {
+            fail .InvalidTlv {
+                tlv_type: t,
+                declared_len: vlen_u16,
+                available: rem - V2_MIN_TLV_LEN,
+            }
+        }
+        let val_start: u64 = pos + V2_MIN_TLV_LEN
+        let val_end: u64 = val_start + vlen
+        if t == target_type {
+            return .Some(TlvView {
+                tlv_type: t,
+                value: bytes[val_start..val_end],
+                offset_in_tlv_section: pos,
+            })
+        }
+        pos = val_end
+    }
+    .None
+}
+
+/// Finds the first nested SSL sub-TLV matching `raw_type` (zero-alloc).
+pub fn SslTlvView.find_sub_tlv(s: SslTlvView, raw_type: u8) -> Option<[u8]> from { s } fails { ProxyError } {
+    match find_raw_tlv(s.sub_tlvs_bytes, raw_type)? {
+        .Some(t) => .Some(t.value),
+        .None => .None,
+    }
+}
+
+/// Returns the `PP2_TYPE_SSL_VERSION (0x21)` value if present.
+pub fn SslTlvView.version(s: SslTlvView) -> Option<[u8]> from { s } fails { ProxyError } {
+    s.find_sub_tlv(PP2_TYPE_SSL_VERSION)?
+}
+
+/// Returns the `PP2_TYPE_SSL_CN (0x22)` value if present.
+pub fn SslTlvView.common_name(s: SslTlvView) -> Option<[u8]> from { s } fails { ProxyError } {
+    s.find_sub_tlv(PP2_TYPE_SSL_CN)?
+}
+
+/// Returns the `PP2_TYPE_SSL_CIPHER (0x23)` value if present.
+pub fn SslTlvView.cipher(s: SslTlvView) -> Option<[u8]> from { s } fails { ProxyError } {
+    s.find_sub_tlv(PP2_TYPE_SSL_CIPHER)?
+}
+
+/// Returns the `PP2_TYPE_SSL_SIG_ALG (0x24)` value if present.
+pub fn SslTlvView.sig_alg(s: SslTlvView) -> Option<[u8]> from { s } fails { ProxyError } {
+    s.find_sub_tlv(PP2_TYPE_SSL_SIG_ALG)?
+}
+
+/// Returns the `PP2_TYPE_SSL_KEY_ALG (0x25)` value if present.
+pub fn SslTlvView.key_alg(s: SslTlvView) -> Option<[u8]> from { s } fails { ProxyError } {
+    s.find_sub_tlv(PP2_TYPE_SSL_KEY_ALG)?
+}
+
+/// Returns the `PP2_TYPE_SSL_GROUP (0x26)` value if present.
+pub fn SslTlvView.group(s: SslTlvView) -> Option<[u8]> from { s } fails { ProxyError } {
+    s.find_sub_tlv(PP2_TYPE_SSL_GROUP)?
+}
+
+/// Returns the `PP2_TYPE_SSL_SIG_SCHEME (0x27)` value if present.
+pub fn SslTlvView.sig_scheme(s: SslTlvView) -> Option<[u8]> from { s } fails { ProxyError } {
+    s.find_sub_tlv(PP2_TYPE_SSL_SIG_SCHEME)?
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Vendor Extension Views (AWS PrivateLink, Azure PLS, GCP PSC)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of an AWS NLB / PrivateLink TLV (`0xEA`).
+@derive(Copy)
+pub struct AwsTlvView {
+    /// AWS TLV subtype (`0x01` = `PP2_SUBTYPE_AWS_VPCE_ID`).
+    pub subtype: u8
+    /// Subtype payload bytes (e.g. ASCII `"vpce-0123456789abcdef0"` for subtype `0x01`).
+    pub payload: [u8]
+}
+
+/// Parses an AWS vendor TLV value (`len >= 1`).
+pub fn AwsTlvView.parse(value: [u8]) -> AwsTlvView from { value } fails { ProxyError } {
+    let n: u64 = value.len()
+    if n < 1u64 {
+        fail .InvalidTlv { tlv_type: PP2_TYPE_AWS, declared_len: 0u16, available: 0u64 }
+    }
+    AwsTlvView { subtype: value[0u64], payload: value[1u64..n] }
+}
+
+/// Returns the VPC Endpoint ID bytes if `subtype == PP2_SUBTYPE_AWS_VPCE_ID (0x01)`.
+@inline(always)
+pub fn AwsTlvView.vpce_id(a: AwsTlvView) -> Option<[u8]> from { a } {
+    if a.subtype == PP2_SUBTYPE_AWS_VPCE_ID {
+        .Some(a.payload)
+    } else {
+        .None
+    }
+}
+
+/// Zero-allocation view of an Azure Private Link Service TLV (`0xEE`).
+@derive(Copy, Eq, Show)
+pub struct AzureTlvView {
+    /// Azure TLV subtype (`0x01` = `PP2_SUBTYPE_AZURE_PRIVATEENDPOINT_LINKID`).
+    pub subtype: u8
+    /// 32-bit little-endian Private Endpoint LinkID.
+    pub link_id: u32
+}
+
+/// Parses an Azure Private Link TLV value (must be 5 bytes: subtype `0x01` + LE `u32` LinkID).
+pub fn AzureTlvView.parse(value: [u8]) -> AzureTlvView fails { ProxyError } {
+    let n: u64 = value.len()
+    if n != 5u64 || value[0u64] != PP2_SUBTYPE_AZURE_PRIVATEENDPOINT_LINKID {
+        fail .InvalidTlv {
+            tlv_type: PP2_TYPE_AZURE,
+            declared_len: n.to_u16(),
+            available: n,
+        }
+    }
+    AzureTlvView {
+        subtype: value[0u64],
+        link_id: std.bytes.load_u32_le(value, 1u64),
+    }
+}
+
+/// Zero-allocation view of a Google Cloud Private Service Connect (PSC) TLV (`0xE0`).
+@derive(Copy, Eq, Show)
+pub struct GcpTlvView {
+    /// 64-bit big-endian PSC Connection ID.
+    pub psc_connection_id: u64
+}
+
+/// Parses a GCP PSC TLV value (must be 8 bytes BE `u64`).
+pub fn GcpTlvView.parse(value: [u8]) -> GcpTlvView fails { ProxyError } {
+    let n: u64 = value.len()
+    if n != 8u64 {
+        fail .InvalidTlv {
+            tlv_type: PP2_TYPE_GCP,
+            declared_len: n.to_u16(),
+            available: n,
+        }
+    }
+    GcpTlvView { psc_connection_id: std.bytes.load_u64_be(value, 0u64) }
+}
+
+// ---------------------------------------------------------------------------
+// Typed Decoded TLV Enum
+// ---------------------------------------------------------------------------
+
+/// Typed zero-allocation decoding of any PROXY Protocol v2 TLV entry.
+@derive(Copy)
+pub enum ParsedTlv {
+    Alpn { pub value: [u8] }
+    Authority { pub value: [u8] }
+    Crc32c { pub checksum: u32 }
+    Noop { pub value: [u8] }
+    UniqueId { pub value: [u8] }
+    Ssl { pub ssl: SslTlvView }
+    Netns { pub value: [u8] }
+    Aws { pub aws: AwsTlvView }
+    Azure { pub azure: AzureTlvView }
+    Gcp { pub gcp: GcpTlvView }
+    Unknown { pub tlv_type: u8, pub value: [u8] }
+}
+
+/// Decodes a raw `TlvView` into a typed `ParsedTlv`, validating fixed-width formats.
+pub fn TlvView.decode(t: TlvView) -> ParsedTlv from { t } fails { ProxyError } {
+    match t.tlv_type {
+        PP2_TYPE_ALPN => .Alpn { value: t.value },
+        PP2_TYPE_AUTHORITY => .Authority { value: t.value },
+        PP2_TYPE_CRC32C => {
+            if t.value.len() != 4u64 {
+                fail .InvalidTlv {
+                    tlv_type: PP2_TYPE_CRC32C,
+                    declared_len: t.value.len().to_u16(),
+                    available: t.value.len(),
+                }
+            }
+            .Crc32c { checksum: std.bytes.load_u32_be(t.value, 0u64) }
+        }
+        PP2_TYPE_NOOP => .Noop { value: t.value },
+        PP2_TYPE_UNIQUE_ID => .UniqueId { value: t.value },
+        PP2_TYPE_SSL => .Ssl { ssl: SslTlvView.parse(t.value)? },
+        PP2_TYPE_NETNS => .Netns { value: t.value },
+        PP2_TYPE_AWS => .Aws { aws: AwsTlvView.parse(t.value)? },
+        PP2_TYPE_AZURE => .Azure { azure: AzureTlvView.parse(t.value)? },
+        PP2_TYPE_GCP => .Gcp { gcp: GcpTlvView.parse(t.value)? },
+        raw => .Unknown { tlv_type: raw, value: t.value },
+    }
+}

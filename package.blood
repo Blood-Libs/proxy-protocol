@@ -1,0 +1,11 @@
+/// Pure Blood zero-allocation HAProxy PROXY Protocol v1 (text) & v2 (binary) codec,
+/// TLV / SSL sub-TLV / Cloud vendor (AWS, Azure, GCP) parser, Castagnoli CRC-32C verifier,
+/// and canonical writers over `[u8]`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "proxy_protocol"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

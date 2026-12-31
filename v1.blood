@@ -1,0 +1,894 @@
+/// HAProxy PROXY Protocol v1 (human-readable text format) zero-allocation parser and encoder.
+///
+/// Implements the strict HAProxy PROXY Protocol v1 specification:
+/// - Exact `"PROXY "` prefix (6 bytes, case-sensitive)
+/// - Protocol token: `"TCP4"`, `"TCP6"`, or `"UNKNOWN"`
+/// - Strict IPv4 (no illegal leading zeros, `0..=255`) and RFC 4291 / RFC 5952 IPv6
+///   (including `::` zero compression and IPv4-mapped `::ffff:a.b.c.d`)
+/// - Strict TCP ports (`0..=65535`, no leading zeros except `"0"`)
+/// - Strict single ASCII space (`0x20`) separators, strict `<= 107` byte total length,
+///   and strict `\r\n` CRLF termination (rejecting lone `\n` or double spaces).
+namespace proxy_protocol
+
+/// Strict maximum length of a PROXY Protocol v1 header including `"PROXY "` and `"\r\n"`.
+pub const V1_MAX_LEN: u64 = 107u64
+
+/// Length of the mandatory v1 prefix `"PROXY "`.
+pub const V1_PREFIX_LEN: u64 = 6u64
+
+/// Minimum length of a valid v1 header (`"PROXY UNKNOWN\r\n"` = 15 bytes).
+pub const V1_MIN_LEN: u64 = 15u64
+
+/// Mandatory ASCII prefix bytes `"PROXY "`.
+pub const V1_PREFIX_BYTES: [u8; 6] = [0x50u8, 0x52u8, 0x4Fu8, 0x58u8, 0x59u8, 0x20u8]
+
+/// Decoded address payload of a PROXY Protocol v1 header.
+@derive(Copy, Eq, Show)
+pub enum V1Addresses {
+    Tcp4 {
+        pub src_ip: [u8; 4]
+        pub dst_ip: [u8; 4]
+        pub src_port: u16
+        pub dst_port: u16
+    }
+    Tcp6 {
+        pub src_ip: [u8; 16]
+        pub dst_ip: [u8; 16]
+        pub src_port: u16
+        pub dst_port: u16
+    }
+    Unknown
+}
+
+/// Returns the canonical protocol string (`"TCP4"`, `"TCP6"`, or `"UNKNOWN"`).
+@inline(always)
+pub fn V1Addresses.protocol_str(a: V1Addresses) -> str {
+    match a {
+        .Tcp4 { .. } => "TCP4",
+        .Tcp6 { .. } => "TCP6",
+        .Unknown => "UNKNOWN",
+    }
+}
+
+/// Zero-allocation parsed view of a PROXY Protocol v1 text header.
+@derive(Copy)
+pub struct V1HeaderView {
+    /// Exact raw header bytes including the trailing `\r\n` (`raw.len() == consumed`).
+    pub raw: [u8]
+    /// Total bytes consumed from the input buffer (offset where TCP/TLS payload begins).
+    pub consumed: u64
+    /// Parsed `TCP4`, `TCP6`, or `UNKNOWN` addresses.
+    pub addresses: V1Addresses
+}
+
+/// Returns `"TCP4"`, `"TCP6"`, or `"UNKNOWN"` for this header.
+@inline(always)
+pub fn V1HeaderView.protocol_str(h: V1HeaderView) -> str {
+    h.addresses.protocol_str()
+}
+
+/// Returns the raw address portion between the protocol token (and optional single space) and `\r\n`.
+pub fn V1HeaderView.addresses_bytes(h: V1HeaderView) -> [u8] from { h } {
+    let proto_len: u64 = match h.addresses {
+        .Tcp4 { .. } | .Tcp6 { .. } => 4u64,
+        .Unknown => 7u64,
+    }
+    let start: u64 = V1_PREFIX_LEN + proto_len
+    let end: u64 = h.consumed - 2u64
+    if start < end && h.raw[start] == 0x20u8 {
+        h.raw[start + 1u64..end]
+    } else {
+        h.raw[start..end]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict Zero-Alloc IPv4, IPv6 & TCP Port Parsers
+// ---------------------------------------------------------------------------
+
+/// Parses a strict dotted-decimal IPv4 address (`a.b.c.d`, `0..=255`, no illegal leading zeros).
+pub fn parse_ipv4_bytes(s: [u8]) -> [u8; 4] fails { ProxyError } {
+    let n: u64 = s.len()
+    if n < 7u64 || n > 15u64 {
+        fail .InvalidAddress
+    }
+    let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let pos: u64 = 0u64
+    let octet_idx: u64 = 0u64
+
+    while octet_idx < 4u64 {
+        if pos >= n {
+            fail .InvalidAddress
+        }
+        let start: u64 = pos
+        let val: u32 = 0u32
+        while pos < n && s[pos] != 0x2Eu8 {
+            let b: u8 = s[pos]
+            if b < 0x30u8 || b > 0x39u8 {
+                fail .InvalidAddress
+            }
+            val = (val * 10u32) + (b - 0x30u8).to_u32()
+            pos += 1u64
+            if pos - start > 3u64 {
+                fail .InvalidAddress
+            }
+        }
+        let dlen: u64 = pos - start
+        if dlen == 0u64 {
+            fail .InvalidAddress
+        }
+        if dlen > 1u64 && s[start] == 0x30u8 {
+            fail .InvalidAddress
+        }
+        if val > 255u32 {
+            fail .InvalidAddress
+        }
+        out[octet_idx] = val.to_u8()
+        octet_idx += 1u64
+        if octet_idx < 4u64 {
+            if pos >= n || s[pos] != 0x2Eu8 {
+                fail .InvalidAddress
+            }
+            pos += 1u64
+        } else {
+            if pos != n {
+                fail .InvalidAddress
+            }
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn hex_nibble(b: u8) -> u16 fails { ProxyError } {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        (b - 0x30u8).to_u16()
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        (b - 0x61u8 + 10u8).to_u16()
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        (b - 0x41u8 + 10u8).to_u16()
+    } else {
+        fail .InvalidAddress
+    }
+}
+
+/// Parses a strict RFC 4291 / RFC 5952 IPv6 address (supporting `::` compression and IPv4-mapped suffix).
+pub fn parse_ipv6_bytes(s: [u8]) -> [u8; 16] fails { ProxyError } {
+    let n: u64 = s.len()
+    if n < 2u64 || n > 45u64 {
+        fail .InvalidAddress
+    }
+
+    let head: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let tail: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let head_len: u64 = 0u64
+    let tail_len: u64 = 0u64
+    let has_double: bool = false
+    let i: u64 = 0u64
+
+    if s[0u64] == 0x3Au8 {
+        if n < 2u64 || s[1u64] != 0x3Au8 {
+            fail .InvalidAddress
+        }
+        has_double = true
+        i = 2u64
+        if i == n {
+            return [
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            ]
+        }
+    }
+
+    while i < n {
+        if s[i] == 0x3Au8 {
+            fail .InvalidAddress
+        }
+        let seg_start: u64 = i
+        let has_dot: bool = false
+        while i < n && s[i] != 0x3Au8 {
+            if s[i] == 0x2Eu8 {
+                has_dot = true
+            }
+            i += 1u64
+        }
+        let seg_len: u64 = i - seg_start
+        if has_dot {
+            // Embedded IPv4 suffix must be the final segment (occupies 2 16-bit groups).
+            if i != n {
+                fail .InvalidAddress
+            }
+            let v4: [u8; 4] = parse_ipv4_bytes(s[seg_start..i])?
+            let w_hi: u16 = (v4[0u64].to_u16() << 8u16) | v4[1u64].to_u16()
+            let w_lo: u16 = (v4[2u64].to_u16() << 8u16) | v4[3u64].to_u16()
+            if !has_double {
+                if head_len > 6u64 {
+                    fail .InvalidAddress
+                }
+                head[head_len] = w_hi
+                head[head_len + 1u64] = w_lo
+                head_len += 2u64
+            } else {
+                if head_len + tail_len > 5u64 {
+                    fail .InvalidAddress
+                }
+                tail[tail_len] = w_hi
+                tail[tail_len + 1u64] = w_lo
+                tail_len += 2u64
+            }
+            break
+        } else {
+            if seg_len == 0u64 || seg_len > 4u64 {
+                fail .InvalidAddress
+            }
+            let val: u16 = 0u16
+            let k: u64 = seg_start
+            while k < i {
+                let nib: u16 = hex_nibble(s[k])?
+                val = (val << 4u16) | nib
+                k += 1u64
+            }
+            if !has_double {
+                if head_len >= 8u64 {
+                    fail .InvalidAddress
+                }
+                head[head_len] = val
+                head_len += 1u64
+            } else {
+                if head_len + tail_len >= 7u64 {
+                    fail .InvalidAddress
+                }
+                tail[tail_len] = val
+                tail_len += 1u64
+            }
+            if i == n {
+                break
+            }
+            // Consume ':'
+            i += 1u64
+            if i == n {
+                // Trailing single ':' is invalid.
+                fail .InvalidAddress
+            }
+            if s[i] == 0x3Au8 {
+                if has_double {
+                    fail .InvalidAddress
+                }
+                has_double = true
+                i += 1u64
+                if i == n {
+                    break
+                }
+            }
+        }
+    }
+
+    if !has_double {
+        if head_len != 8u64 {
+            fail .InvalidAddress
+        }
+    } else {
+        if head_len + tail_len > 7u64 {
+            fail .InvalidAddress
+        }
+    }
+
+    let out: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let hi: u64 = 0u64
+    while hi < head_len {
+        let w: u16 = head[hi]
+        out[hi * 2u64] = (w >> 8u16).to_u8()
+        out[hi * 2u64 + 1u64] = (w & 0xFFu16).to_u8()
+        hi += 1u64
+    }
+    let tail_base: u64 = 8u64 - tail_len
+    let ti: u64 = 0u64
+    while ti < tail_len {
+        let w: u16 = tail[ti]
+        let g: u64 = tail_base + ti
+        out[g * 2u64] = (w >> 8u16).to_u8()
+        out[g * 2u64 + 1u64] = (w & 0xFFu16).to_u8()
+        ti += 1u64
+    }
+    out
+}
+
+/// Parses a strict decimal TCP port (`0..=65535`, rejecting leading zeros such as `"080"` or `"00"`).
+pub fn parse_port_bytes(s: [u8]) -> u16 fails { ProxyError } {
+    let n: u64 = s.len()
+    if n == 0u64 || n > 5u64 {
+        fail .InvalidPort
+    }
+    if n > 1u64 && s[0u64] == 0x30u8 {
+        fail .InvalidPort
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            fail .InvalidPort
+        }
+        val = (val * 10u32) + (b - 0x30u8).to_u32()
+        i += 1u64
+    }
+    if val > 65535u32 {
+        fail .InvalidPort
+    }
+    val.to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Strict Zero-Alloc V1 Text Header Parser
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_bytes_prefix(token: [u8], target: [u8]) -> bool {
+    let n: u64 = token.len()
+    if n > target.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if token[i] != target[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+priv fn find_space(buf: [u8], from: u64, end: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < end {
+        if buf[i] == 0x20u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv const PROTO_TCP4: [u8; 4] = [0x54u8, 0x43u8, 0x50u8, 0x34u8]
+priv const PROTO_TCP6: [u8; 4] = [0x54u8, 0x43u8, 0x50u8, 0x36u8]
+priv const PROTO_UNKNOWN: [u8; 7] = [0x55u8, 0x4Eu8, 0x4Bu8, 0x4Eu8, 0x4Fu8, 0x57u8, 0x4Eu8]
+
+/// Parses a single HAProxy PROXY Protocol v1 header from the start of `buf`.
+///
+/// Distinguishes retryable `ProxyError.Incomplete` from terminal errors across every prefix cut.
+/// Trailing payload bytes after `\r\n` are left untouched; use `hdr.consumed` to slice `buf[hdr.consumed..]`.
+pub fn parse_v1(buf: [u8]) -> V1HeaderView from { buf } fails { ProxyError } {
+    let n: u64 = buf.len()
+    if n == 0u64 {
+        fail .Incomplete { needed: V1_MIN_LEN, available: 0u64 }
+    }
+
+    // 1. Validate mandatory `"PROXY "` prefix byte-by-byte so invalid prefixes fail immediately.
+    let prefix_check: u64 = if n < V1_PREFIX_LEN { n } else { V1_PREFIX_LEN }
+    let pi: u64 = 0u64
+    while pi < prefix_check {
+        if buf[pi] != V1_PREFIX_BYTES[pi] {
+            fail .InvalidSignature
+        }
+        pi += 1u64
+    }
+    if n < V1_PREFIX_LEN {
+        fail .Incomplete { needed: V1_MIN_LEN, available: n }
+    }
+
+    // 2. Scan up to V1_MAX_LEN for '\r' (rejecting lone '\n' before '\r').
+    let scan_limit: u64 = if n < V1_MAX_LEN { n } else { V1_MAX_LEN }
+    let has_cr: bool = false
+    let cr_pos: u64 = scan_limit
+    let si: u64 = V1_PREFIX_LEN
+    while si < scan_limit {
+        let b: u8 = buf[si]
+        if b == 0x0Au8 {
+            fail .InvalidSuffix
+        }
+        if b == 0x0Du8 {
+            if si > V1_MAX_LEN - 2u64 {
+                fail .HeaderTooLong { len: si + 2u64, max: V1_MAX_LEN }
+            }
+            has_cr = true
+            cr_pos = si
+            break
+        }
+        si += 1u64
+    }
+
+    if !has_cr && n >= V1_MAX_LEN - 1u64 {
+        // Even if the next bytes were "\r\n", total length would be >= 108 > 107.
+        fail .HeaderTooLong { len: n, max: V1_MAX_LEN }
+    }
+
+    let body_end: u64 = if has_cr { cr_pos } else { n }
+    if body_end == V1_PREFIX_LEN {
+        if has_cr {
+            fail .InvalidProtocol
+        }
+        fail .Incomplete { needed: V1_MIN_LEN, available: n }
+    }
+
+    // 3. Extract protocol token right after `"PROXY "`.
+    if buf[V1_PREFIX_LEN] == 0x20u8 {
+        fail .InvalidProtocol
+    }
+    let proto_end: u64 = match find_space(buf, V1_PREFIX_LEN, body_end) {
+        .Some(sp) => sp,
+        .None => body_end,
+    }
+    let has_space_after_proto: bool = proto_end < body_end
+    let proto_tok: [u8] = buf[V1_PREFIX_LEN..proto_end]
+
+    // UNKNOWN protocol
+    if std.bytes.eq(proto_tok, PROTO_UNKNOWN) {
+        if has_cr {
+            if !std.bytes.is_valid_utf8(buf[0u64..body_end]) {
+                fail .InvalidUtf8
+            }
+            if body_end + 1u64 >= n {
+                fail .Incomplete { needed: body_end + 2u64, available: n }
+            }
+            if buf[body_end + 1u64] != 0x0Au8 {
+                fail .InvalidSuffix
+            }
+            let total: u64 = body_end + 2u64
+            return V1HeaderView {
+                raw: buf[0u64..total],
+                consumed: total,
+                addresses: .Unknown,
+            }
+        }
+        let safe_end: u64 = std.bytes.utf8_rewind_incomplete(buf, body_end)
+        if !std.bytes.is_valid_utf8(buf[0u64..safe_end]) {
+            fail .InvalidUtf8
+        }
+        // Also reject impossible UTF-8 lead bytes sitting in the final 1..3 bytes.
+        let ui: u64 = safe_end
+        while ui < body_end {
+            let ub: u8 = buf[ui]
+            if ub == 0xC0u8 || ub == 0xC1u8 || ub >= 0xF5u8 || (ub >= 0x80u8 && ub <= 0xBFu8 && ui == safe_end) {
+                fail .InvalidUtf8
+            }
+            ui += 1u64
+        }
+        fail .Incomplete { needed: body_end + 2u64, available: n }
+    }
+
+    // TCP4 / TCP6 protocols
+    let is_tcp4: bool = std.bytes.eq(proto_tok, PROTO_TCP4)
+    let is_tcp6: bool = !is_tcp4 && std.bytes.eq(proto_tok, PROTO_TCP6)
+    if !is_tcp4 && !is_tcp6 {
+        if !has_cr && !has_space_after_proto {
+            if is_bytes_prefix(proto_tok, PROTO_TCP4)
+                || is_bytes_prefix(proto_tok, PROTO_TCP6)
+                || is_bytes_prefix(proto_tok, PROTO_UNKNOWN)
+            {
+                fail .Incomplete { needed: V1_MIN_LEN, available: n }
+            }
+        }
+        fail .InvalidProtocol
+    }
+
+    if !has_space_after_proto {
+        if has_cr {
+            fail .InvalidAddress
+        }
+        fail .Incomplete { needed: body_end + 2u64, available: n }
+    }
+
+    // Parse 4 strictly single-space-separated fields: src_ip, dst_ip, src_port, dst_port
+    let cur: u64 = proto_end + 1u64
+    let s1: u64 = match find_space(buf, cur, body_end) {
+        .Some(sp) => sp,
+        .None => {
+            if has_cr {
+                fail .InvalidAddress
+            }
+            fail .Incomplete { needed: body_end + 2u64, available: n }
+        }
+    }
+    let src_ip_slice: [u8] = buf[cur..s1]
+
+    cur = s1 + 1u64
+    let s2: u64 = match find_space(buf, cur, body_end) {
+        .Some(sp) => sp,
+        .None => {
+            // Validate already-completed src_ip before reporting Incomplete/InvalidAddress.
+            if is_tcp4 {
+                let _ = parse_ipv4_bytes(src_ip_slice)?
+            } else {
+                let _ = parse_ipv6_bytes(src_ip_slice)?
+            }
+            if has_cr {
+                fail .InvalidAddress
+            }
+            fail .Incomplete { needed: body_end + 2u64, available: n }
+        }
+    }
+    let dst_ip_slice: [u8] = buf[cur..s2]
+
+    cur = s2 + 1u64
+    let s3: u64 = match find_space(buf, cur, body_end) {
+        .Some(sp) => sp,
+        .None => {
+            if is_tcp4 {
+                let _ = parse_ipv4_bytes(src_ip_slice)?
+                let _ = parse_ipv4_bytes(dst_ip_slice)?
+            } else {
+                let _ = parse_ipv6_bytes(src_ip_slice)?
+                let _ = parse_ipv6_bytes(dst_ip_slice)?
+            }
+            if has_cr {
+                fail .InvalidPort
+            }
+            fail .Incomplete { needed: body_end + 2u64, available: n }
+        }
+    }
+    let src_port_slice: [u8] = buf[cur..s3]
+
+    cur = s3 + 1u64
+    let extra_sp: Option<u64> = find_space(buf, cur, body_end)
+
+    // Validate fields in canonical wire order.
+    let addrs: V1Addresses = if is_tcp4 {
+        let sip: [u8; 4] = parse_ipv4_bytes(src_ip_slice)?
+        let dip: [u8; 4] = parse_ipv4_bytes(dst_ip_slice)?
+        let sport: u16 = parse_port_bytes(src_port_slice)?
+        match extra_sp {
+            .Some(sp) => {
+                if sp == cur {
+                    fail .InvalidPort
+                }
+                let _ = parse_port_bytes(buf[cur..sp])?
+                fail .InvalidSuffix
+            }
+            .None => {
+                if !has_cr {
+                    if cur < body_end {
+                        let _ = parse_port_bytes(buf[cur..body_end])?
+                    }
+                    fail .Incomplete { needed: body_end + 2u64, available: n }
+                }
+                let dport: u16 = parse_port_bytes(buf[cur..body_end])?
+                .Tcp4 { src_ip: sip, dst_ip: dip, src_port: sport, dst_port: dport }
+            }
+        }
+    } else {
+        let sip: [u8; 16] = parse_ipv6_bytes(src_ip_slice)?
+        let dip: [u8; 16] = parse_ipv6_bytes(dst_ip_slice)?
+        let sport: u16 = parse_port_bytes(src_port_slice)?
+        match extra_sp {
+            .Some(sp) => {
+                if sp == cur {
+                    fail .InvalidPort
+                }
+                let _ = parse_port_bytes(buf[cur..sp])?
+                fail .InvalidSuffix
+            }
+            .None => {
+                if !has_cr {
+                    if cur < body_end {
+                        let _ = parse_port_bytes(buf[cur..body_end])?
+                    }
+                    fail .Incomplete { needed: body_end + 2u64, available: n }
+                }
+                let dport: u16 = parse_port_bytes(buf[cur..body_end])?
+                .Tcp6 { src_ip: sip, dst_ip: dip, src_port: sport, dst_port: dport }
+            }
+        }
+    }
+
+    if body_end + 1u64 >= n {
+        fail .Incomplete { needed: body_end + 2u64, available: n }
+    }
+    if buf[body_end + 1u64] != 0x0Au8 {
+        fail .InvalidSuffix
+    }
+    let total: u64 = body_end + 2u64
+    V1HeaderView {
+        raw: buf[0u64..total],
+        consumed: total,
+        addresses: addrs,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Canonical V1 Encoder (RFC 5952 IPv6)
+// ---------------------------------------------------------------------------
+
+priv const HEX_LOWER: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+]
+
+priv fn push_byte_into(mut out: [u8], pos: u64, b: u8) -> u64 fails { ProxyError } {
+    let next: u64 = slice_reserve(out.len(), pos, 1u64)?
+    out[pos] = b
+    next
+}
+
+priv fn push_slice_into(mut out: [u8], pos: u64, src: [u8]) -> u64 fails { ProxyError } {
+    let next: u64 = slice_reserve(out.len(), pos, src.len())?
+    slice_copy(mut out, pos, src)
+    next
+}
+
+/// Formats `v` (`0..=65535`) as decimal ASCII without leading zeros into `out[pos..]`.
+pub fn format_u16_into(v: u16, mut out: [u8], pos: u64) -> u64 fails { ProxyError } {
+    if v == 0u16 {
+        return push_byte_into(mut out, pos, 0x30u8)?
+    }
+    let tmp: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+    let len: u64 = 0u64
+    let cur: u16 = v
+    while cur > 0u16 {
+        tmp[len] = 0x30u8 + (cur % 10u16).to_u8()
+        cur = cur / 10u16
+        len += 1u64
+    }
+    let next: u64 = slice_reserve(out.len(), pos, len)?
+    let i: u64 = 0u64
+    while i < len {
+        out[pos + i] = tmp[len - 1u64 - i]
+        i += 1u64
+    }
+    next
+}
+
+priv fn format_hex_u16_into(v: u16, mut out: [u8], pos: u64) -> u64 fails { ProxyError } {
+    if v == 0u16 {
+        return push_byte_into(mut out, pos, 0x30u8)?
+    }
+    let tmp: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let len: u64 = 0u64
+    let cur: u16 = v
+    while cur > 0u16 {
+        tmp[len] = HEX_LOWER[(cur & 0x0Fu16).to_u64()]
+        cur = cur >> 4u16
+        len += 1u64
+    }
+    let next: u64 = slice_reserve(out.len(), pos, len)?
+    let i: u64 = 0u64
+    while i < len {
+        out[pos + i] = tmp[len - 1u64 - i]
+        i += 1u64
+    }
+    next
+}
+
+/// Formats an IPv4 address into `out[pos..]` in dotted-decimal notation, returning the new cursor.
+pub fn format_ipv4_into(ip: [u8; 4], mut out: [u8], pos: u64) -> u64 fails { ProxyError } {
+    let p: u64 = format_u16_into(ip[0u64].to_u16(), mut out, pos)?
+    p = push_byte_into(mut out, p, 0x2Eu8)?
+    p = format_u16_into(ip[1u64].to_u16(), mut out, p)?
+    p = push_byte_into(mut out, p, 0x2Eu8)?
+    p = format_u16_into(ip[2u64].to_u16(), mut out, p)?
+    p = push_byte_into(mut out, p, 0x2Eu8)?
+    format_u16_into(ip[3u64].to_u16(), mut out, p)?
+}
+
+/// Formats an IPv6 address into `out[pos..]` using canonical RFC 5952 compression
+/// (including `::ffff:a.b.c.d` for IPv4-mapped addresses), returning the new cursor.
+pub fn format_ipv6_into(ip: [u8; 16], mut out: [u8], pos: u64) -> u64 fails { ProxyError } {
+    let g: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let gi: u64 = 0u64
+    while gi < 8u64 {
+        g[gi] = (ip[gi * 2u64].to_u16() << 8u16) | ip[gi * 2u64 + 1u64].to_u16()
+        gi += 1u64
+    }
+
+    // RFC 5952 §5: IPv4-mapped `::ffff:a.b.c.d`
+    if g[0u64] == 0u16 && g[1u64] == 0u16 && g[2u64] == 0u16
+        && g[3u64] == 0u16 && g[4u64] == 0u16 && g[5u64] == 0xFFFFu16
+    {
+        let p: u64 = push_slice_into(mut out, pos, [0x3Au8, 0x3Au8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x3Au8])?
+        return format_ipv4_into([ip[12u64], ip[13u64], ip[14u64], ip[15u64]], mut out, p)?
+    }
+
+    // Find longest consecutive run of zero groups of length >= 2 (ties: leftmost).
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < 8u64 {
+        if g[idx] == 0u16 {
+            if cur_len == 0u64 {
+                cur_start = idx
+            }
+            cur_len += 1u64
+            if cur_len >= 2u64 && cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0u64
+        }
+        idx += 1u64
+    }
+
+    let p: u64 = pos
+    let k: u64 = 0u64
+    while k < 8u64 {
+        if best_len >= 2u64 && k == best_start {
+            p = push_byte_into(mut out, p, 0x3Au8)?
+            p = push_byte_into(mut out, p, 0x3Au8)?
+            k += best_len
+            continue
+        }
+        if k > 0u64 && !(best_len >= 2u64 && k == best_start + best_len) {
+            p = push_byte_into(mut out, p, 0x3Au8)?
+        }
+        p = format_hex_u16_into(g[k], mut out, p)?
+        k += 1u64
+    }
+    p
+}
+
+/// Serializes a PROXY Protocol v1 text header directly into `out` with zero heap allocations.
+/// Returns the exact number of bytes written (`<= 107`).
+pub fn encode_v1_into(addr: V1Addresses, mut out: [u8]) -> u64 fails { ProxyError } {
+    let p: u64 = push_slice_into(mut out, 0u64, V1_PREFIX_BYTES)?
+    match addr {
+        .Unknown => {
+            p = push_slice_into(mut out, p, PROTO_UNKNOWN)?
+            p = push_byte_into(mut out, p, 0x0Du8)?
+            push_byte_into(mut out, p, 0x0Au8)?
+        }
+        .Tcp4 { src_ip, dst_ip, src_port, dst_port } => {
+            p = push_slice_into(mut out, p, PROTO_TCP4)?
+            p = push_byte_into(mut out, p, 0x20u8)?
+            p = format_ipv4_into(src_ip, mut out, p)?
+            p = push_byte_into(mut out, p, 0x20u8)?
+            p = format_ipv4_into(dst_ip, mut out, p)?
+            p = push_byte_into(mut out, p, 0x20u8)?
+            p = format_u16_into(src_port, mut out, p)?
+            p = push_byte_into(mut out, p, 0x20u8)?
+            p = format_u16_into(dst_port, mut out, p)?
+            p = push_byte_into(mut out, p, 0x0Du8)?
+            push_byte_into(mut out, p, 0x0Au8)?
+        }
+        .Tcp6 { src_ip, dst_ip, src_port, dst_port } => {
+            p = push_slice_into(mut out, p, PROTO_TCP6)?
+            p = push_byte_into(mut out, p, 0x20u8)?
+            p = format_ipv6_into(src_ip, mut out, p)?
+            p = push_byte_into(mut out, p, 0x20u8)?
+            p = format_ipv6_into(dst_ip, mut out, p)?
+            p = push_byte_into(mut out, p, 0x20u8)?
+            p = format_u16_into(src_port, mut out, p)?
+            p = push_byte_into(mut out, p, 0x20u8)?
+            p = format_u16_into(dst_port, mut out, p)?
+            p = push_byte_into(mut out, p, 0x0Du8)?
+            push_byte_into(mut out, p, 0x0Au8)?
+        }
+    }
+}
+
+priv fn push_ipv4_bytes(mut b: std.bytes.Bytes, ip: [u8; 4]) {
+    b.push_u64(ip[0u64].to_u64())
+    b.push_byte(0x2Eu8)
+    b.push_u64(ip[1u64].to_u64())
+    b.push_byte(0x2Eu8)
+    b.push_u64(ip[2u64].to_u64())
+    b.push_byte(0x2Eu8)
+    b.push_u64(ip[3u64].to_u64())
+}
+
+priv fn push_hex_u16_bytes(mut b: std.bytes.Bytes, v: u16) {
+    if v == 0u16 {
+        b.push_byte(0x30u8)
+        return
+    }
+    let tmp: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let len: u64 = 0u64
+    let cur: u16 = v
+    while cur > 0u16 {
+        tmp[len] = HEX_LOWER[(cur & 0x0Fu16).to_u64()]
+        cur = cur >> 4u16
+        len += 1u64
+    }
+    let i: u64 = 0u64
+    while i < len {
+        b.push_byte(tmp[len - 1u64 - i])
+        i += 1u64
+    }
+}
+
+priv fn push_ipv6_bytes(mut b: std.bytes.Bytes, ip: [u8; 16]) {
+    let g: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let gi: u64 = 0u64
+    while gi < 8u64 {
+        g[gi] = (ip[gi * 2u64].to_u16() << 8u16) | ip[gi * 2u64 + 1u64].to_u16()
+        gi += 1u64
+    }
+
+    if g[0u64] == 0u16 && g[1u64] == 0u16 && g[2u64] == 0u16
+        && g[3u64] == 0u16 && g[4u64] == 0u16 && g[5u64] == 0xFFFFu16
+    {
+        b.push_bytes([0x3Au8, 0x3Au8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x3Au8])
+        push_ipv4_bytes(mut b, [ip[12u64], ip[13u64], ip[14u64], ip[15u64]])
+        return
+    }
+
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < 8u64 {
+        if g[idx] == 0u16 {
+            if cur_len == 0u64 {
+                cur_start = idx
+            }
+            cur_len += 1u64
+            if cur_len >= 2u64 && cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0u64
+        }
+        idx += 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < 8u64 {
+        if best_len >= 2u64 && k == best_start {
+            b.push_byte(0x3Au8)
+            b.push_byte(0x3Au8)
+            k += best_len
+            continue
+        }
+        if k > 0u64 && !(best_len >= 2u64 && k == best_start + best_len) {
+            b.push_byte(0x3Au8)
+        }
+        push_hex_u16_bytes(mut b, g[k])
+        k += 1u64
+    }
+}
+
+/// Serializes a PROXY Protocol v1 text header into an owned `Vec<u8>`.
+pub fn encode_v1(addr: V1Addresses) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(V1_MAX_LEN)
+    b.push_bytes(V1_PREFIX_BYTES)
+    match addr {
+        .Unknown => {
+            b.push_bytes(PROTO_UNKNOWN)
+            b.push_byte(0x0Du8)
+            b.push_byte(0x0Au8)
+        }
+        .Tcp4 { src_ip, dst_ip, src_port, dst_port } => {
+            b.push_bytes(PROTO_TCP4)
+            b.push_byte(0x20u8)
+            push_ipv4_bytes(mut b, src_ip)
+            b.push_byte(0x20u8)
+            push_ipv4_bytes(mut b, dst_ip)
+            b.push_byte(0x20u8)
+            b.push_u64(src_port.to_u64())
+            b.push_byte(0x20u8)
+            b.push_u64(dst_port.to_u64())
+            b.push_byte(0x0Du8)
+            b.push_byte(0x0Au8)
+        }
+        .Tcp6 { src_ip, dst_ip, src_port, dst_port } => {
+            b.push_bytes(PROTO_TCP6)
+            b.push_byte(0x20u8)
+            push_ipv6_bytes(mut b, src_ip)
+            b.push_byte(0x20u8)
+            push_ipv6_bytes(mut b, dst_ip)
+            b.push_byte(0x20u8)
+            b.push_u64(src_port.to_u64())
+            b.push_byte(0x20u8)
+            b.push_u64(dst_port.to_u64())
+            b.push_byte(0x0Du8)
+            b.push_byte(0x0Au8)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}

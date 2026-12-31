@@ -1,0 +1,377 @@
+/// Comprehensive unit tests for HAProxy PROXY Protocol v1 (text):
+/// TCP4, TCP6 (RFC 4291 / RFC 5952 / IPv4-mapped), UNKNOWN, strict validation,
+/// framing errors, prefix-by-prefix `Incomplete` vs terminal error separation,
+/// and zero-allocation canonical encoding round-trips.
+namespace proxy_protocol
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "v1_tcp4_valid_and_payload_separation" {
+    let raw: Vec<u8> = str_bytes("PROXY TCP4 255.255.255.255 192.168.1.101 65535 443\r\nGET / HTTP/1.1\r\n")
+    let hdr: V1HeaderView = parse_v1(raw.view_of())?
+    assert hdr.consumed == 52u64
+    assert hdr.raw.len() == 52u64
+    assert hdr.protocol_str() == "TCP4"
+    assert std.bytes.eq(hdr.addresses_bytes(), str_bytes("255.255.255.255 192.168.1.101 65535 443").view_of())
+
+    let tail: [u8] = raw.view_of()[hdr.consumed..raw.len()]
+    assert std.bytes.eq(tail, str_bytes("GET / HTTP/1.1\r\n").view_of())
+
+    match hdr.addresses {
+        .Tcp4 { src_ip, dst_ip, src_port, dst_port } => {
+            assert src_ip == [255u8, 255u8, 255u8, 255u8]
+            assert dst_ip == [192u8, 168u8, 1u8, 101u8]
+            assert src_port == 65535u16
+            assert dst_port == 443u16
+        }
+        _ => assert false
+    }
+
+    let z: Vec<u8> = str_bytes("PROXY TCP4 0.0.0.0 127.0.0.1 0 80\r\n")
+    let zh: V1HeaderView = parse_v1(z.view_of())?
+    assert zh.consumed == z.len()
+    match zh.addresses {
+        .Tcp4 { src_ip, dst_ip, src_port, dst_port } => {
+            assert src_ip == [0u8, 0u8, 0u8, 0u8]
+            assert dst_ip == [127u8, 0u8, 0u8, 1u8]
+            assert src_port == 0u16
+            assert dst_port == 80u16
+        }
+        _ => assert false
+    }
+}
+
+test "v1_tcp6_full_compressed_wildcard_and_ipv4_mapped" {
+    let full: Vec<u8> = str_bytes("PROXY TCP6 1234:5678:90aB:Cdef:fedc:ba09:8765:4321 ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 443 65535\r\nHi!")
+    let h1: V1HeaderView = parse_v1(full.view_of())?
+    assert h1.consumed == full.len() - 3u64
+    assert h1.protocol_str() == "TCP6"
+    match h1.addresses {
+        .Tcp6 { src_ip, dst_ip, src_port, dst_port } => {
+            assert src_ip == [
+                0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x90u8, 0xABu8, 0xCDu8, 0xEFu8,
+                0xFEu8, 0xDCu8, 0xBAu8, 0x09u8, 0x87u8, 0x65u8, 0x43u8, 0x21u8,
+            ]
+            assert dst_ip == [
+                0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+                0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+            ]
+            assert src_port == 443u16
+            assert dst_port == 65535u16
+        }
+        _ => assert false
+    }
+
+    let c1: Vec<u8> = str_bytes("PROXY TCP6 :: ::1 1 2\r\n")
+    let hc1: V1HeaderView = parse_v1(c1.view_of())?
+    match hc1.addresses {
+        .Tcp6 { src_ip, dst_ip, src_port, dst_port } => {
+            assert src_ip == [0u8; 16]
+            assert dst_ip == [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+            assert src_port == 1u16
+            assert dst_port == 2u16
+        }
+        _ => assert false
+    }
+
+    let c2: Vec<u8> = str_bytes("PROXY TCP6 ffff:: ffff:ffff:ffff:ffff::ffff:ffff:ffff 80 8080\r\n")
+    let hc2: V1HeaderView = parse_v1(c2.view_of())?
+    match hc2.addresses {
+        .Tcp6 { src_ip, dst_ip, .. } => {
+            assert src_ip[0u64] == 0xFFu8 && src_ip[1u64] == 0xFFu8 && src_ip[2u64] == 0u8 && src_ip[15u64] == 0u8
+            assert dst_ip[8u64] == 0u8 && dst_ip[9u64] == 0u8 && dst_ip[7u64] == 0xFFu8 && dst_ip[10u64] == 0xFFu8
+        }
+        _ => assert false
+    }
+
+    let mapped: Vec<u8> = str_bytes("PROXY TCP6 ::ffff:192.0.2.128 64:ff9b::192.0.2.33 54321 443\r\n")
+    let hm: V1HeaderView = parse_v1(mapped.view_of())?
+    match hm.addresses {
+        .Tcp6 { src_ip, dst_ip, src_port, dst_port } => {
+            assert src_ip == [
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0xFFu8, 0xFFu8, 192u8, 0u8, 2u8, 128u8,
+            ]
+            assert dst_ip == [
+                0u8, 0x64u8, 0xFFu8, 0x9Bu8, 0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0u8, 0u8, 192u8, 0u8, 2u8, 33u8,
+            ]
+            assert src_port == 54321u16
+            assert dst_port == 443u16
+        }
+        _ => assert false
+    }
+
+    let full_v4: [u8; 16] = parse_ipv6_bytes(str_bytes("1:2:3:4:5:6:10.20.30.40").view_of())?
+    assert full_v4 == [
+        0u8, 1u8, 0u8, 2u8, 0u8, 3u8, 0u8, 4u8,
+        0u8, 5u8, 0u8, 6u8, 10u8, 20u8, 30u8, 40u8,
+    ]
+}
+
+test "v1_unknown_bare_worst_case_107b_and_utf8" {
+    let bare: Vec<u8> = str_bytes("PROXY UNKNOWN\r\nTwo")
+    let h1: V1HeaderView = parse_v1(bare.view_of())?
+    assert h1.consumed == 15u64
+    assert h1.addresses == .Unknown
+    assert h1.protocol_str() == "UNKNOWN"
+    assert h1.addresses_bytes().len() == 0u64
+
+    let worst: Vec<u8> = str_bytes("PROXY UNKNOWN ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 65535 65535\r\n")
+    assert worst.len() == 107u64
+    let h2: V1HeaderView = parse_v1(worst.view_of())?
+    assert h2.consumed == 107u64
+    assert h2.addresses == .Unknown
+    assert h2.addresses_bytes().len() == 91u64
+
+    let bad_utf8: [u8; 20] = [
+        0x50u8, 0x52u8, 0x4Fu8, 0x58u8, 0x59u8, 0x20u8,
+        0x55u8, 0x4Eu8, 0x4Bu8, 0x4Eu8, 0x4Fu8, 0x57u8, 0x4Eu8,
+        0x20u8, 0xF0u8, 0x90u8, 0x80u8, 0x41u8, 0x0Du8, 0x0Au8,
+    ]
+    assert (try parse_v1(bad_utf8)) is .Err(.InvalidUtf8)
+}
+
+test "v1_reject_invalid_ipv4_and_ports" {
+    let bad_ips: [str; 8] = [
+        "PROXY TCP4 255.0255.255.255 255.255.255.255 65535 65535\r\n",
+        "PROXY TCP4 01.2.3.4 5.6.7.8 80 443\r\n",
+        "PROXY TCP4 00.0.0.0 5.6.7.8 80 443\r\n",
+        "PROXY TCP4 255.255.255.255 256.255.255.255 65535 65535\r\n",
+        "PROXY TCP4 1.2.3 5.6.7.8 80 443\r\n",
+        "PROXY TCP4 1.2.3.4.5 5.6.7.8 80 443\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7. 80 443\r\n",
+        "PROXY TCP4 1.2.3.4 -1.2.3.4 80 443\r\n",
+    ]
+    for s in bad_ips {
+        let b: Vec<u8> = str_bytes(s)
+        assert (try parse_v1(b.view_of())) is .Err(.InvalidAddress)
+    }
+
+    let bad_ports: [str; 7] = [
+        "PROXY TCP4 1.2.3.4 5.6.7.8 05535 65535\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 65535 05535\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 00 443\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 65536 443\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 80 65536\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 80a 443\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 80 +443\r\n",
+    ]
+    for s in bad_ports {
+        let b: Vec<u8> = str_bytes(s)
+        assert (try parse_v1(b.view_of())) is .Err(.InvalidPort)
+    }
+}
+
+test "v1_reject_invalid_ipv6" {
+    let bad_v6: [str; 10] = [
+        "PROXY TCP6 ffff:gggg:ffff:ffff:ffff:ffff:ffff:ffff ::1 80 443\r\n",
+        "PROXY TCP6 ::1 ffff:ffff:0ffff:ffff:ffff:ffff:ffff:ffff 80 443\r\n",
+        "PROXY TCP6 ffff::ffff:ffff:ffff:ffff::ffff ::1 80 443\r\n",
+        "PROXY TCP6 ::: ::1 80 443\r\n",
+        "PROXY TCP6 :1 ::1 80 443\r\n",
+        "PROXY TCP6 1: ::1 80 443\r\n",
+        "PROXY TCP6 1:2:3:4:5:6:7:8:: ::1 80 443\r\n",
+        "PROXY TCP6 1:2:3:4:5:6::192.0.2.1 ::1 80 443\r\n",
+        "PROXY TCP6 1:2:3:4:5:6:7 ::1 80 443\r\n",
+        "PROXY TCP6 ::ffff:256.0.0.1 ::1 80 443\r\n",
+    ]
+    for s in bad_v6 {
+        let b: Vec<u8> = str_bytes(s)
+        assert (try parse_v1(b.view_of())) is .Err(.InvalidAddress)
+    }
+}
+
+test "v1_reject_framing_length_case_and_double_spaces" {
+    let long108: Vec<u8> = str_bytes("PROXY UNKNOWN ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 65535 65535 \r\n")
+    assert long108.len() == 108u64
+    assert (try parse_v1(long108.view_of())) is .Err(.HeaderTooLong { .. })
+
+    let long_nocr: Vec<u8> = str_bytes("PROXY UNKNOWN aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert (try parse_v1(long_nocr.view_of())) is .Err(.HeaderTooLong { .. })
+
+    assert (try parse_v1(str_bytes("PROXY UNKNOWN\n").view_of())) is .Err(.InvalidSuffix)
+    assert (try parse_v1(str_bytes("PROXY TCP4 1.2.3.4 5.6.7.8 80 443\n").view_of())) is .Err(.InvalidSuffix)
+    assert (try parse_v1(str_bytes("PROXY TCP4 127.0.0.1 192.168.1.1 80 443\r\t").view_of())) is .Err(.InvalidSuffix)
+
+    assert (try parse_v1(str_bytes("proxy UNKNOWN\r\n").view_of())) is .Err(.InvalidSignature)
+    assert (try parse_v1(str_bytes("PROX\r\n").view_of())) is .Err(.InvalidSignature)
+    assert (try parse_v1(str_bytes("\r\n").view_of())) is .Err(.InvalidSignature)
+    assert (try parse_v1(str_bytes("abc\r").view_of())) is .Err(.InvalidSignature)
+    assert (try parse_v1(str_bytes("PRAX").view_of())) is .Err(.InvalidSignature)
+    assert (try parse_v1(str_bytes("PROXY tcp4\r\n").view_of())) is .Err(.InvalidProtocol)
+    assert (try parse_v1(str_bytes("PROXY UNKN\r\n").view_of())) is .Err(.InvalidProtocol)
+    assert (try parse_v1(str_bytes("PROXY \r\n").view_of())) is .Err(.InvalidProtocol)
+
+    assert (try parse_v1(str_bytes("PROXY  TCP4 1.2.3.4 5.6.7.8 80 443\r\n").view_of())) is .Err(.InvalidProtocol)
+    assert (try parse_v1(str_bytes("PROXY TCP4  1.2.3.4 5.6.7.8 80 443\r\n").view_of())) is .Err(.InvalidAddress)
+    assert (try parse_v1(str_bytes("PROXY TCP4 1.2.3.4  5.6.7.8 80 443\r\n").view_of())) is .Err(.InvalidAddress)
+    assert (try parse_v1(str_bytes("PROXY TCP4 1.2.3.4 5.6.7.8  80 443\r\n").view_of())) is .Err(.InvalidPort)
+    assert (try parse_v1(str_bytes("PROXY TCP4 1.2.3.4 5.6.7.8 80  443\r\n").view_of())) is .Err(.InvalidPort)
+    assert (try parse_v1(str_bytes("PROXY TCP4 1.2.3.4 5.6.7.8 80 443 \r\n").view_of())) is .Err(.InvalidSuffix)
+}
+
+test "v1_incomplete_every_prefix_cut_and_early_terminal_rejection" {
+    let samples: [str; 3] = [
+        "PROXY TCP4 192.168.0.1 10.0.0.2 54321 443\r\n",
+        "PROXY TCP6 2001:db8::1 ::ffff:192.0.2.128 8080 443\r\n",
+        "PROXY UNKNOWN extra info\r\n",
+    ]
+    for sample in samples {
+        let full: Vec<u8> = str_bytes(sample)
+        let k: u64 = 0u64
+        while k < full.len() {
+            let r: Result<V1HeaderView, ProxyError> = try parse_v1(full.view_of()[0u64..k])
+            match r {
+                .Err(e) => {
+                    assert e.is_incomplete()
+                    assert !e.is_terminal()
+                }
+                .Ok(_) => assert false
+            }
+            k += 1u64
+        }
+        let ok_hdr: V1HeaderView = parse_v1(full.view_of())?
+        assert ok_hdr.consumed == full.len()
+    }
+
+    assert (try parse_v1(str_bytes("PROXY XYZ").view_of())) is .Err(.InvalidProtocol)
+    assert (try parse_v1(str_bytes("PROXY TCP4 999.0.0.1 1.2.3.4").view_of())) is .Err(.InvalidAddress)
+    assert (try parse_v1(str_bytes("PROXY TCP4 1.2.3.4 5.6.7.8 080 443").view_of())) is .Err(.InvalidPort)
+}
+
+test "v1_encode_into_owned_rfc5952_and_buffer_too_small" {
+    let out: [u8; 107] = [0u8; 107]
+
+    let n_unk: u64 = encode_v1_into(.Unknown, mut out)?
+    assert std.bytes.eq(out[0u64..n_unk], str_bytes("PROXY UNKNOWN\r\n").view_of())
+    assert std.bytes.eq(encode_v1(.Unknown).view_of(), out[0u64..n_unk])
+
+    let a4: V1Addresses = .Tcp4 {
+        src_ip: [127u8, 0u8, 1u8, 2u8],
+        dst_ip: [192u8, 168u8, 1u8, 101u8],
+        src_port: 80u16,
+        dst_port: 443u16,
+    }
+    let n4: u64 = encode_v1_into(a4, mut out)?
+    assert std.bytes.eq(out[0u64..n4], str_bytes("PROXY TCP4 127.0.1.2 192.168.1.101 80 443\r\n").view_of())
+    assert std.bytes.eq(encode_v1(a4).view_of(), out[0u64..n4])
+    let p4: V1HeaderView = parse_v1(out[0u64..n4])?
+    assert p4.addresses == a4
+
+    let ip_tie: [u8; 16] = parse_ipv6_bytes(str_bytes("2001:0:0:1:0:0:0:1").view_of())?
+    let ip_single_zero: [u8; 16] = parse_ipv6_bytes(str_bytes("2001:db8:0:1:1:1:1:1").view_of())?
+    let a6: V1Addresses = .Tcp6 {
+        src_ip: ip_tie,
+        dst_ip: ip_single_zero,
+        src_port: 0u16,
+        dst_port: 65535u16,
+    }
+    let n6: u64 = encode_v1_into(a6, mut out)?
+    assert std.bytes.eq(out[0u64..n6], str_bytes("PROXY TCP6 2001:0:0:1::1 2001:db8:0:1:1:1:1:1 0 65535\r\n").view_of())
+    assert std.bytes.eq(encode_v1(a6).view_of(), out[0u64..n6])
+    let p6: V1HeaderView = parse_v1(out[0u64..n6])?
+    assert p6.addresses == a6
+
+    let ip_mapped: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0xFFu8, 0xFFu8, 192u8, 0u8, 2u8, 128u8,
+    ]
+    let am: V1Addresses = .Tcp6 {
+        src_ip: ip_mapped,
+        dst_ip: [0u8; 16],
+        src_port: 12345u16,
+        dst_port: 443u16,
+    }
+    let nm: u64 = encode_v1_into(am, mut out)?
+    assert std.bytes.eq(out[0u64..nm], str_bytes("PROXY TCP6 ::ffff:192.0.2.128 :: 12345 443\r\n").view_of())
+    assert parse_v1(out[0u64..nm])?.addresses == am
+
+    let small: [u8; 64] = [0u8; 64]
+    let k: u64 = 0u64
+    while k < n4 {
+        assert (try encode_v1_into(a4, mut small[0u64..k])) is .Err(.BufferTooSmall { .. })
+        k += 1u64
+    }
+}
+
+test "v1_ipv4_and_port_boundary_values" {
+    assert parse_ipv4_bytes(str_bytes("0.0.0.0").view_of())? == [0u8, 0u8, 0u8, 0u8]
+    assert parse_ipv4_bytes(str_bytes("10.20.30.40").view_of())? == [10u8, 20u8, 30u8, 40u8]
+    assert parse_ipv4_bytes(str_bytes("255.255.255.255").view_of())? == [255u8, 255u8, 255u8, 255u8]
+    assert (try parse_ipv4_bytes(str_bytes("1.2.3.256").view_of())) is .Err(.InvalidAddress)
+    assert (try parse_ipv4_bytes(str_bytes("1.2.3.00").view_of())) is .Err(.InvalidAddress)
+
+    assert parse_port_bytes(str_bytes("0").view_of())? == 0u16
+    assert parse_port_bytes(str_bytes("1").view_of())? == 1u16
+    assert parse_port_bytes(str_bytes("65535").view_of())? == 65535u16
+    assert (try parse_port_bytes([])) is .Err(.InvalidPort)
+    assert (try parse_port_bytes(str_bytes("65536").view_of())) is .Err(.InvalidPort)
+    assert (try parse_port_bytes(str_bytes("01").view_of())) is .Err(.InvalidPort)
+}
+
+test "v1_ipv6_rfc5952_leftmost_tiebreak_and_embedded_v4_edge_cases" {
+    // Equal-length zero runs: RFC 5952 §4.2.3 picks the LEFTMOST run.
+    let tie: [u8; 16] = parse_ipv6_bytes(str_bytes("2001:0:0:1:0:0:2:3").view_of())?
+    let out: [u8; 64] = [0u8; 64]
+    let n: u64 = format_ipv6_into(tie, mut out, 0u64)?
+    assert std.bytes.eq(out[0u64..n], str_bytes("2001::1:0:0:2:3").view_of())
+
+    // Trailing zero run compression
+    let trail: [u8; 16] = parse_ipv6_bytes(str_bytes("fe80:0:0:0:0:0:0:0").view_of())?
+    let nt: u64 = format_ipv6_into(trail, mut out, 0u64)?
+    assert std.bytes.eq(out[0u64..nt], str_bytes("fe80::").view_of())
+
+    // Leading zero run compression
+    let lead: [u8; 16] = parse_ipv6_bytes(str_bytes("0:0:0:0:0:0:0:1").view_of())?
+    let nl: u64 = format_ipv6_into(lead, mut out, 0u64)?
+    assert std.bytes.eq(out[0u64..nl], str_bytes("::1").view_of())
+
+    // Embedded IPv4 after :: with zero hex groups before it
+    let compat: [u8; 16] = parse_ipv6_bytes(str_bytes("::192.0.2.1").view_of())?
+    assert compat == [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 0u8, 2u8, 1u8]
+}
+
+test "v1_missing_fields_with_crlf_fail_terminally" {
+    assert (try parse_v1(str_bytes("PROXY TCP4\r\n").view_of())) is .Err(.InvalidAddress)
+    assert (try parse_v1(str_bytes("PROXY TCP4 1.2.3.4\r\n").view_of())) is .Err(.InvalidAddress)
+    assert (try parse_v1(str_bytes("PROXY TCP4 1.2.3.4 5.6.7.8\r\n").view_of())) is .Err(.InvalidAddress)
+    assert (try parse_v1(str_bytes("PROXY TCP4 1.2.3.4 5.6.7.8 80\r\n").view_of())) is .Err(.InvalidPort)
+    assert (try parse_v1(str_bytes("PROXY TCP6 ::1\r\n").view_of())) is .Err(.InvalidAddress)
+    assert (try parse_v1(str_bytes("PROXY TCP6 ::1 ::2 80\r\n").view_of())) is .Err(.InvalidPort)
+}
+
+test "v1_unknown_valid_utf8_and_exact_107_byte_limit" {
+    let utf8_ok: Vec<u8> = str_bytes("PROXY UNKNOWN café-lb-01\r\nPAYLOAD")
+    let h: V1HeaderView = parse_v1(utf8_ok.view_of())?
+    assert h.addresses == .Unknown
+    assert std.bytes.eq(utf8_ok.view_of()[h.consumed..utf8_ok.len()], str_bytes("PAYLOAD").view_of())
+
+    // Exactly 106 bytes without '\r' is already impossible to complete in <= 107 bytes!
+    let b106: std.bytes.Bytes = std.bytes.Bytes.new()
+    b106.push_bytes(str_bytes("PROXY UNKNOWN ").view_of())
+    let i: u64 = b106.len()
+    while i < 106u64 {
+        b106.push_byte(0x61u8)
+        i += 1u64
+    }
+    assert b106.len() == 106u64
+    assert (try parse_v1(b106.view_of())) is .Err(.HeaderTooLong { .. })
+
+    // 105 bytes + '\r' (106 total) is Incomplete waiting for '\n' at byte 106 (total 107)!
+    let b106_cr: std.bytes.Bytes = std.bytes.Bytes.new()
+    b106_cr.push_bytes(str_bytes("PROXY UNKNOWN ").view_of())
+    let j: u64 = b106_cr.len()
+    while j < 105u64 {
+        b106_cr.push_byte(0x61u8)
+        j += 1u64
+    }
+    b106_cr.push_byte(0x0Du8)
+    assert b106_cr.len() == 106u64
+    assert (try parse_v1(b106_cr.view_of())) is .Err(.Incomplete { .. })
+    b106_cr.push_byte(0x0Au8)
+    assert b106_cr.len() == 107u64
+    assert parse_v1(b106_cr.view_of())?.consumed == 107u64
+}

@@ -1,0 +1,630 @@
+/// Canonical HAProxy PROXY Protocol v2 binary writers:
+/// - `SliceProxyV2Writer`: `@derive(Copy)` zero-allocation writer directly into caller-owned `mut [u8]`
+///   with automatic `length` backpatch, streaming SSL sub-TLV framing, and automatic Castagnoli
+///   `PP2_TYPE_CRC32C` insertion & calculation.
+/// - `ProxyV2Builder`: owned growable writer over `std.bytes.Bytes` with the same full TLV/SSL/cloud/CRC32C API.
+///
+/// Every header emitted by both writers is 100% wire-compatible with HAProxy and Rust `ppp 2.3.0`.
+namespace proxy_protocol
+
+/// Bookmark returned by `begin_ssl` so `end_ssl` can backpatch the 16-bit `PP2_TYPE_SSL` length.
+@derive(Copy, Eq, Show)
+pub struct SslTlvMark {
+    priv header_offset: u64
+    priv active: bool
+}
+
+// ---------------------------------------------------------------------------
+// 1. SliceProxyV2Writer — @derive(Copy) Zero-Alloc Writer Over mut [u8]
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` PROXY Protocol v2 writer directly into caller-owned `mut [u8]`.
+///
+/// Supports writing single or concatenated v2 headers, arbitrary TLVs, nested `PP2_TYPE_SSL`
+/// sub-TLVs, cloud vendor TLVs (AWS VPCE, Azure Private Link, GCP PSC), automatic `length`
+/// backpatching, and automatic `PP2_TYPE_CRC32C` calculation on `finish` / `finish_with_crc32c`.
+@derive(Copy, Eq, Show)
+pub struct SliceProxyV2Writer {
+    priv start: u64
+    priv pos: u64
+    priv open: bool
+    priv ssl_open: bool
+    priv has_crc32c: bool
+    priv crc32c_val_offset: u64
+}
+
+/// Creates a new `SliceProxyV2Writer` positioned at offset `0`.
+@inline(always)
+pub fn SliceProxyV2Writer.new() -> SliceProxyV2Writer {
+    SliceProxyV2Writer {
+        start: 0u64,
+        pos: 0u64,
+        open: false,
+        ssl_open: false,
+        has_crc32c: false,
+        crc32c_val_offset: 0u64,
+    }
+}
+
+/// Creates a new `SliceProxyV2Writer` positioned at byte offset `at` inside `dst`.
+@inline(always)
+pub fn SliceProxyV2Writer.new_at(at: u64) -> SliceProxyV2Writer {
+    SliceProxyV2Writer {
+        start: at,
+        pos: at,
+        open: false,
+        ssl_open: false,
+        has_crc32c: false,
+        crc32c_val_offset: 0u64,
+    }
+}
+
+/// Returns the current write cursor (total bytes written from offset 0).
+@inline(always)
+pub fn SliceProxyV2Writer.written_len(w: SliceProxyV2Writer) -> u64 {
+    w.pos
+}
+
+/// Resets the writer back to offset `0` with no open header.
+@inline(always)
+pub fn SliceProxyV2Writer.reset(mut w: SliceProxyV2Writer) {
+    w.start = 0u64
+    w.pos = 0u64
+    w.open = false
+    w.ssl_open = false
+    w.has_crc32c = false
+    w.crc32c_val_offset = 0u64
+}
+
+/// Begins a new PROXY Protocol v2 header at `dst[w.pos..]`, writing the 12-byte signature,
+/// `ver_cmd`, `fam_proto`, placeholder `length`, and address bytes.
+pub fn SliceProxyV2Writer.begin(
+    mut w: SliceProxyV2Writer,
+    mut dst: [u8],
+    command: Command,
+    transport: TransportProtocol,
+    addresses: V2Addresses,
+) fails { ProxyError } {
+    if w.open {
+        fail .InvalidWriterInput
+    }
+    let family: AddressFamily = addresses.address_family()
+    let addr_len: u64 = family.addr_len()
+    let need: u64 = V2_MIN_HEADER_LEN + addr_len
+    let end: u64 = slice_reserve(dst.len(), w.pos, need)?
+
+    // Validate Unix path lengths before mutating destination slice.
+    match addresses {
+        .Unix { src, dst: unix_dst } => {
+            if src.len() > V2_UNIX_PATH_LEN || unix_dst.len() > V2_UNIX_PATH_LEN {
+                fail .InvalidWriterInput
+            }
+        }
+        _ => ()
+    }
+
+    let base: u64 = w.pos
+    slice_copy(mut dst, base, V2_SIGNATURE)
+    dst[base + 12u64] = (V2_VERSION << 4u8) | command.to_nibble()
+    dst[base + 13u64] = (family.to_nibble() << 4u8) | transport.to_nibble()
+    store_u16_be_slice(mut dst, base + 14u64, 0u16)
+
+    match addresses {
+        .Unspec => ()
+        .Ipv4 { src_ip, dst_ip, src_port, dst_port } => {
+            slice_copy(mut dst, base + 16u64, src_ip)
+            slice_copy(mut dst, base + 20u64, dst_ip)
+            store_u16_be_slice(mut dst, base + 24u64, src_port)
+            store_u16_be_slice(mut dst, base + 26u64, dst_port)
+        }
+        .Ipv6 { src_ip, dst_ip, src_port, dst_port } => {
+            slice_copy(mut dst, base + 16u64, src_ip)
+            slice_copy(mut dst, base + 32u64, dst_ip)
+            store_u16_be_slice(mut dst, base + 48u64, src_port)
+            store_u16_be_slice(mut dst, base + 50u64, dst_port)
+        }
+        .Unix { src, dst: unix_dst } => {
+            slice_copy(mut dst, base + 16u64, src)
+            slice_zero(mut dst, base + 16u64 + src.len(), V2_UNIX_PATH_LEN - src.len())
+            slice_copy(mut dst, base + 124u64, unix_dst)
+            slice_zero(mut dst, base + 124u64 + unix_dst.len(), V2_UNIX_PATH_LEN - unix_dst.len())
+        }
+    }
+
+    w.start = base
+    w.pos = end
+    w.open = true
+    w.ssl_open = false
+    w.has_crc32c = false
+    w.crc32c_val_offset = 0u64
+}
+
+/// Appends a raw TLV `(tlv_type, value)` to the open v2 header.
+pub fn SliceProxyV2Writer.write_tlv(
+    mut w: SliceProxyV2Writer,
+    mut dst: [u8],
+    tlv_type: u8,
+    value: [u8],
+) fails { ProxyError } {
+    if !w.open || w.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let vlen: u64 = value.len()
+    if vlen > 65535u64 {
+        fail .PayloadTooLong { len: vlen }
+    }
+    let need: u64 = V2_MIN_TLV_LEN + vlen
+    let end: u64 = slice_reserve(dst.len(), w.pos, need)?
+    let new_payload_len: u64 = (end - w.start) - V2_MIN_HEADER_LEN
+    if new_payload_len > 65535u64 {
+        fail .PayloadTooLong { len: new_payload_len }
+    }
+    dst[w.pos] = tlv_type
+    store_u16_be_slice(mut dst, w.pos + 1u64, vlen.to_u16())
+    slice_copy(mut dst, w.pos + V2_MIN_TLV_LEN, value)
+    w.pos = end
+}
+
+/// Appends `PP2_TYPE_ALPN (0x01)`.
+pub fn SliceProxyV2Writer.write_alpn(mut w: SliceProxyV2Writer, mut dst: [u8], alpn: [u8]) fails { ProxyError } {
+    w.write_tlv(mut dst, PP2_TYPE_ALPN, alpn)?
+}
+
+/// Appends `PP2_TYPE_AUTHORITY (0x02)` (e.g. TLS SNI hostname).
+pub fn SliceProxyV2Writer.write_authority(mut w: SliceProxyV2Writer, mut dst: [u8], authority: [u8]) fails { ProxyError } {
+    w.write_tlv(mut dst, PP2_TYPE_AUTHORITY, authority)?
+}
+
+/// Appends `PP2_TYPE_NOOP (0x04)` filled with `pad_len` zero bytes (zero-alloc).
+pub fn SliceProxyV2Writer.write_noop(mut w: SliceProxyV2Writer, mut dst: [u8], pad_len: u16) fails { ProxyError } {
+    if !w.open || w.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let plen: u64 = pad_len.to_u64()
+    let end: u64 = slice_reserve(dst.len(), w.pos, V2_MIN_TLV_LEN + plen)?
+    let new_payload_len: u64 = (end - w.start) - V2_MIN_HEADER_LEN
+    if new_payload_len > 65535u64 {
+        fail .PayloadTooLong { len: new_payload_len }
+    }
+    dst[w.pos] = PP2_TYPE_NOOP
+    store_u16_be_slice(mut dst, w.pos + 1u64, pad_len)
+    slice_zero(mut dst, w.pos + V2_MIN_TLV_LEN, plen)
+    w.pos = end
+}
+
+/// Appends `PP2_TYPE_UNIQUE_ID (0x05)`.
+pub fn SliceProxyV2Writer.write_unique_id(mut w: SliceProxyV2Writer, mut dst: [u8], unique_id: [u8]) fails { ProxyError } {
+    w.write_tlv(mut dst, PP2_TYPE_UNIQUE_ID, unique_id)?
+}
+
+/// Appends `PP2_TYPE_NETNS (0x30)`.
+pub fn SliceProxyV2Writer.write_netns(mut w: SliceProxyV2Writer, mut dst: [u8], netns: [u8]) fails { ProxyError } {
+    w.write_tlv(mut dst, PP2_TYPE_NETNS, netns)?
+}
+
+/// Appends an AWS PrivateLink VPC Endpoint ID TLV (`0xEA`, subtype `0x01`).
+pub fn SliceProxyV2Writer.write_aws_vpce_id(mut w: SliceProxyV2Writer, mut dst: [u8], vpce_id: [u8]) fails { ProxyError } {
+    if !w.open || w.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let vlen: u64 = checked_add_u64(1u64, vpce_id.len())?
+    if vlen > 65535u64 {
+        fail .PayloadTooLong { len: vlen }
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, V2_MIN_TLV_LEN + vlen)?
+    let new_payload_len: u64 = (end - w.start) - V2_MIN_HEADER_LEN
+    if new_payload_len > 65535u64 {
+        fail .PayloadTooLong { len: new_payload_len }
+    }
+    dst[w.pos] = PP2_TYPE_AWS
+    store_u16_be_slice(mut dst, w.pos + 1u64, vlen.to_u16())
+    dst[w.pos + 3u64] = PP2_SUBTYPE_AWS_VPCE_ID
+    slice_copy(mut dst, w.pos + 4u64, vpce_id)
+    w.pos = end
+}
+
+/// Appends an Azure Private Link Service TLV (`0xEE`, subtype `0x01`, 4-byte LE `link_id`).
+pub fn SliceProxyV2Writer.write_azure_link_id(mut w: SliceProxyV2Writer, mut dst: [u8], link_id: u32) fails { ProxyError } {
+    if !w.open || w.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, V2_MIN_TLV_LEN + 5u64)?
+    let new_payload_len: u64 = (end - w.start) - V2_MIN_HEADER_LEN
+    if new_payload_len > 65535u64 {
+        fail .PayloadTooLong { len: new_payload_len }
+    }
+    dst[w.pos] = PP2_TYPE_AZURE
+    store_u16_be_slice(mut dst, w.pos + 1u64, 5u16)
+    dst[w.pos + 3u64] = PP2_SUBTYPE_AZURE_PRIVATEENDPOINT_LINKID
+    store_u32_le_slice(mut dst, w.pos + 4u64, link_id)
+    w.pos = end
+}
+
+/// Appends a Google Cloud Private Service Connect TLV (`0xE0`, 8-byte BE `psc_connection_id`).
+pub fn SliceProxyV2Writer.write_gcp_psc_connection_id(
+    mut w: SliceProxyV2Writer,
+    mut dst: [u8],
+    psc_connection_id: u64,
+) fails { ProxyError } {
+    if !w.open || w.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, V2_MIN_TLV_LEN + 8u64)?
+    let new_payload_len: u64 = (end - w.start) - V2_MIN_HEADER_LEN
+    if new_payload_len > 65535u64 {
+        fail .PayloadTooLong { len: new_payload_len }
+    }
+    dst[w.pos] = PP2_TYPE_GCP
+    store_u16_be_slice(mut dst, w.pos + 1u64, 8u16)
+    store_u64_be_slice(mut dst, w.pos + 3u64, psc_connection_id)
+    w.pos = end
+}
+
+/// Begins a nested `PP2_TYPE_SSL (0x20)` TLV with `client_flags` and `verify` (BE `u32`).
+/// Append sub-TLVs via `write_ssl_sub_tlv`, then close with `end_ssl`.
+pub fn SliceProxyV2Writer.begin_ssl(
+    mut w: SliceProxyV2Writer,
+    mut dst: [u8],
+    client_flags: u8,
+    verify: u32,
+) -> SslTlvMark fails { ProxyError } {
+    if !w.open || w.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, V2_MIN_TLV_LEN + 5u64)?
+    let new_payload_len: u64 = (end - w.start) - V2_MIN_HEADER_LEN
+    if new_payload_len > 65535u64 {
+        fail .PayloadTooLong { len: new_payload_len }
+    }
+    let hdr_off: u64 = w.pos
+    dst[hdr_off] = PP2_TYPE_SSL
+    store_u16_be_slice(mut dst, hdr_off + 1u64, 5u16)
+    dst[hdr_off + 3u64] = client_flags
+    store_u32_be_slice(mut dst, hdr_off + 4u64, verify)
+    w.pos = end
+    w.ssl_open = true
+    SslTlvMark { header_offset: hdr_off, active: true }
+}
+
+/// Appends a nested SSL sub-TLV (e.g. `PP2_TYPE_SSL_VERSION`, `PP2_TYPE_SSL_CN`, `PP2_TYPE_SSL_CIPHER`).
+pub fn SliceProxyV2Writer.write_ssl_sub_tlv(
+    mut w: SliceProxyV2Writer,
+    mut dst: [u8],
+    sub_type: u8,
+    value: [u8],
+) fails { ProxyError } {
+    if !w.open || !w.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let vlen: u64 = value.len()
+    if vlen > 65535u64 {
+        fail .PayloadTooLong { len: vlen }
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, V2_MIN_TLV_LEN + vlen)?
+    let new_payload_len: u64 = (end - w.start) - V2_MIN_HEADER_LEN
+    if new_payload_len > 65535u64 {
+        fail .PayloadTooLong { len: new_payload_len }
+    }
+    dst[w.pos] = sub_type
+    store_u16_be_slice(mut dst, w.pos + 1u64, vlen.to_u16())
+    slice_copy(mut dst, w.pos + V2_MIN_TLV_LEN, value)
+    w.pos = end
+}
+
+/// Closes an open `PP2_TYPE_SSL` container and backpatches its 16-bit big-endian length.
+pub fn SliceProxyV2Writer.end_ssl(
+    mut w: SliceProxyV2Writer,
+    mut dst: [u8],
+    mark: SslTlvMark,
+) fails { ProxyError } {
+    if !w.open || !w.ssl_open || !mark.active {
+        fail .InvalidWriterInput
+    }
+    let val_len: u64 = w.pos - (mark.header_offset + V2_MIN_TLV_LEN)
+    if val_len > 65535u64 {
+        fail .PayloadTooLong { len: val_len }
+    }
+    store_u16_be_slice(mut dst, mark.header_offset + 1u64, val_len.to_u16())
+    w.ssl_open = false
+}
+
+/// Reserves a `PP2_TYPE_CRC32C (0x03)` TLV placeholder (`7` bytes) at the current cursor.
+/// Its 32-bit Castagnoli checksum is automatically computed and backpatched on `finish`.
+pub fn SliceProxyV2Writer.reserve_crc32c(mut w: SliceProxyV2Writer, mut dst: [u8]) fails { ProxyError } {
+    if !w.open || w.ssl_open || w.has_crc32c {
+        fail .InvalidWriterInput
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, V2_MIN_TLV_LEN + 4u64)?
+    let new_payload_len: u64 = (end - w.start) - V2_MIN_HEADER_LEN
+    if new_payload_len > 65535u64 {
+        fail .PayloadTooLong { len: new_payload_len }
+    }
+    dst[w.pos] = PP2_TYPE_CRC32C
+    store_u16_be_slice(mut dst, w.pos + 1u64, 4u16)
+    slice_zero(mut dst, w.pos + V2_MIN_TLV_LEN, 4u64)
+    w.has_crc32c = true
+    w.crc32c_val_offset = w.pos + V2_MIN_TLV_LEN
+    w.pos = end
+}
+
+/// Finalizes the open v2 header, backpatching its 16-bit big-endian payload `length`
+/// and (if `reserve_crc32c` was called) computing & writing the Castagnoli `PP2_TYPE_CRC32C`.
+/// Returns the total byte length of the finished v2 header (`w.pos - w.start`).
+pub fn SliceProxyV2Writer.finish(mut w: SliceProxyV2Writer, mut dst: [u8]) -> u64 fails { ProxyError } {
+    if !w.open || w.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let total_len: u64 = w.pos - w.start
+    let payload_len: u64 = total_len - V2_MIN_HEADER_LEN
+    if payload_len > 65535u64 {
+        fail .PayloadTooLong { len: payload_len }
+    }
+    store_u16_be_slice(mut dst, w.start + 14u64, payload_len.to_u16())
+    if w.has_crc32c {
+        let crc: u32 = compute_v2_crc32c(dst[w.start..w.pos], w.crc32c_val_offset - w.start)?
+        store_u32_be_slice(mut dst, w.crc32c_val_offset, crc)
+    }
+    w.open = false
+    w.has_crc32c = false
+    w.crc32c_val_offset = 0u64
+    total_len
+}
+
+/// Appends a `PP2_TYPE_CRC32C` TLV (if not already reserved) and finalizes the open v2 header.
+pub fn SliceProxyV2Writer.finish_with_crc32c(mut w: SliceProxyV2Writer, mut dst: [u8]) -> u64 fails { ProxyError } {
+    if !w.has_crc32c {
+        w.reserve_crc32c(mut dst)?
+    }
+    w.finish(mut dst)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. ProxyV2Builder — Owned Growable Writer Over std.bytes.Bytes
+// ---------------------------------------------------------------------------
+
+/// Owned canonical HAProxy PROXY Protocol v2 header builder backed by `std.bytes.Bytes`.
+pub struct ProxyV2Builder {
+    priv buf: std.bytes.Bytes
+    priv ssl_open: bool
+    priv ssl_header_offset: u64
+    priv has_crc32c: bool
+    priv crc32c_val_offset: u64
+}
+
+/// Starts a new owned `ProxyV2Builder` for the given command, transport protocol, and addresses.
+pub fn ProxyV2Builder.new(
+    command: Command,
+    transport: TransportProtocol,
+    addresses: V2Addresses,
+) -> ProxyV2Builder fails { ProxyError } {
+    match addresses {
+        .Unix { src, dst } => {
+            if src.len() > V2_UNIX_PATH_LEN || dst.len() > V2_UNIX_PATH_LEN {
+                fail .InvalidWriterInput
+            }
+        }
+        _ => ()
+    }
+    let family: AddressFamily = addresses.address_family()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(V2_MIN_HEADER_LEN + family.addr_len() + 64u64)
+    b.push_bytes(V2_SIGNATURE)
+    b.push_byte((V2_VERSION << 4u8) | command.to_nibble())
+    b.push_byte((family.to_nibble() << 4u8) | transport.to_nibble())
+    b.push_u16_be(0u16)
+
+    match addresses {
+        .Unspec => ()
+        .Ipv4 { src_ip, dst_ip, src_port, dst_port } => {
+            b.push_bytes(src_ip)
+            b.push_bytes(dst_ip)
+            b.push_u16_be(src_port)
+            b.push_u16_be(dst_port)
+        }
+        .Ipv6 { src_ip, dst_ip, src_port, dst_port } => {
+            b.push_bytes(src_ip)
+            b.push_bytes(dst_ip)
+            b.push_u16_be(src_port)
+            b.push_u16_be(dst_port)
+        }
+        .Unix { src, dst } => {
+            b.push_bytes(src)
+            let i: u64 = src.len()
+            while i < V2_UNIX_PATH_LEN {
+                b.push_byte(0u8)
+                i += 1u64
+            }
+            b.push_bytes(dst)
+            let j: u64 = dst.len()
+            while j < V2_UNIX_PATH_LEN {
+                b.push_byte(0u8)
+                j += 1u64
+            }
+        }
+    }
+
+    ProxyV2Builder {
+        buf: move b,
+        ssl_open: false,
+        ssl_header_offset: 0u64,
+        has_crc32c: false,
+        crc32c_val_offset: 0u64,
+    }
+}
+
+priv fn check_builder_payload(cur_len: u64, add: u64) fails { ProxyError } {
+    let next: u64 = checked_add_u64(cur_len, add)?
+    let payload: u64 = next - V2_MIN_HEADER_LEN
+    if payload > 65535u64 {
+        fail .PayloadTooLong { len: payload }
+    }
+}
+
+/// Appends a raw TLV `(tlv_type, value)`.
+pub fn ProxyV2Builder.tlv(mut b: ProxyV2Builder, tlv_type: u8, value: [u8]) fails { ProxyError } {
+    if b.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let vlen: u64 = value.len()
+    if vlen > 65535u64 {
+        fail .PayloadTooLong { len: vlen }
+    }
+    check_builder_payload(b.buf.len(), V2_MIN_TLV_LEN + vlen)?
+    b.buf.push_byte(tlv_type)
+    b.buf.push_u16_be(vlen.to_u16())
+    b.buf.push_bytes(value)
+}
+
+/// Appends `PP2_TYPE_ALPN (0x01)`.
+pub fn ProxyV2Builder.alpn(mut b: ProxyV2Builder, alpn: [u8]) fails { ProxyError } {
+    b.tlv(PP2_TYPE_ALPN, alpn)?
+}
+
+/// Appends `PP2_TYPE_AUTHORITY (0x02)`.
+pub fn ProxyV2Builder.authority(mut b: ProxyV2Builder, authority: [u8]) fails { ProxyError } {
+    b.tlv(PP2_TYPE_AUTHORITY, authority)?
+}
+
+/// Appends `PP2_TYPE_NOOP (0x04)` filled with `pad_len` zero bytes.
+pub fn ProxyV2Builder.noop(mut b: ProxyV2Builder, pad_len: u16) fails { ProxyError } {
+    if b.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let plen: u64 = pad_len.to_u64()
+    check_builder_payload(b.buf.len(), V2_MIN_TLV_LEN + plen)?
+    b.buf.push_byte(PP2_TYPE_NOOP)
+    b.buf.push_u16_be(pad_len)
+    let i: u64 = 0u64
+    while i < plen {
+        b.buf.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+/// Appends `PP2_TYPE_UNIQUE_ID (0x05)`.
+pub fn ProxyV2Builder.unique_id(mut b: ProxyV2Builder, id: [u8]) fails { ProxyError } {
+    b.tlv(PP2_TYPE_UNIQUE_ID, id)?
+}
+
+/// Appends `PP2_TYPE_NETNS (0x30)`.
+pub fn ProxyV2Builder.netns(mut b: ProxyV2Builder, netns: [u8]) fails { ProxyError } {
+    b.tlv(PP2_TYPE_NETNS, netns)?
+}
+
+/// Appends an AWS PrivateLink VPC Endpoint ID TLV (`0xEA`, subtype `0x01`).
+pub fn ProxyV2Builder.aws_vpce_id(mut b: ProxyV2Builder, vpce_id: [u8]) fails { ProxyError } {
+    if b.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let vlen: u64 = checked_add_u64(1u64, vpce_id.len())?
+    if vlen > 65535u64 {
+        fail .PayloadTooLong { len: vlen }
+    }
+    check_builder_payload(b.buf.len(), V2_MIN_TLV_LEN + vlen)?
+    b.buf.push_byte(PP2_TYPE_AWS)
+    b.buf.push_u16_be(vlen.to_u16())
+    b.buf.push_byte(PP2_SUBTYPE_AWS_VPCE_ID)
+    b.buf.push_bytes(vpce_id)
+}
+
+/// Appends an Azure Private Link Service TLV (`0xEE`, subtype `0x01`, 4-byte LE `link_id`).
+pub fn ProxyV2Builder.azure_link_id(mut b: ProxyV2Builder, link_id: u32) fails { ProxyError } {
+    if b.ssl_open {
+        fail .InvalidWriterInput
+    }
+    check_builder_payload(b.buf.len(), V2_MIN_TLV_LEN + 5u64)?
+    b.buf.push_byte(PP2_TYPE_AZURE)
+    b.buf.push_u16_be(5u16)
+    b.buf.push_byte(PP2_SUBTYPE_AZURE_PRIVATEENDPOINT_LINKID)
+    b.buf.push_u32_le(link_id)
+}
+
+/// Appends a Google Cloud Private Service Connect TLV (`0xE0`, 8-byte BE `psc_connection_id`).
+pub fn ProxyV2Builder.gcp_psc_connection_id(mut b: ProxyV2Builder, psc_connection_id: u64) fails { ProxyError } {
+    if b.ssl_open {
+        fail .InvalidWriterInput
+    }
+    check_builder_payload(b.buf.len(), V2_MIN_TLV_LEN + 8u64)?
+    b.buf.push_byte(PP2_TYPE_GCP)
+    b.buf.push_u16_be(8u16)
+    b.buf.push_u64_be(psc_connection_id)
+}
+
+/// Opens a `PP2_TYPE_SSL (0x20)` container; close with `end_ssl` after calling `ssl_sub_tlv`.
+pub fn ProxyV2Builder.begin_ssl(mut b: ProxyV2Builder, client_flags: u8, verify: u32) fails { ProxyError } {
+    if b.ssl_open {
+        fail .InvalidWriterInput
+    }
+    check_builder_payload(b.buf.len(), V2_MIN_TLV_LEN + 5u64)?
+    b.ssl_header_offset = b.buf.len()
+    b.buf.push_byte(PP2_TYPE_SSL)
+    b.buf.push_u16_be(5u16)
+    b.buf.push_byte(client_flags)
+    b.buf.push_u32_be(verify)
+    b.ssl_open = true
+}
+
+/// Appends a nested SSL sub-TLV while inside `begin_ssl`..`end_ssl`.
+pub fn ProxyV2Builder.ssl_sub_tlv(mut b: ProxyV2Builder, sub_type: u8, value: [u8]) fails { ProxyError } {
+    if !b.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let vlen: u64 = value.len()
+    if vlen > 65535u64 {
+        fail .PayloadTooLong { len: vlen }
+    }
+    check_builder_payload(b.buf.len(), V2_MIN_TLV_LEN + vlen)?
+    b.buf.push_byte(sub_type)
+    b.buf.push_u16_be(vlen.to_u16())
+    b.buf.push_bytes(value)
+}
+
+/// Closes an open `PP2_TYPE_SSL` container and backpatches its 16-bit big-endian length.
+pub fn ProxyV2Builder.end_ssl(mut b: ProxyV2Builder) fails { ProxyError } {
+    if !b.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let val_len: u64 = b.buf.len() - (b.ssl_header_offset + V2_MIN_TLV_LEN)
+    if val_len > 65535u64 {
+        fail .PayloadTooLong { len: val_len }
+    }
+    b.buf.put_u16_be(b.ssl_header_offset + 1u64, val_len.to_u16())
+    b.ssl_open = false
+}
+
+/// Reserves a `PP2_TYPE_CRC32C (0x03)` TLV slot that will be computed automatically on `finish`.
+pub fn ProxyV2Builder.reserve_crc32c(mut b: ProxyV2Builder) fails { ProxyError } {
+    if b.ssl_open || b.has_crc32c {
+        fail .InvalidWriterInput
+    }
+    check_builder_payload(b.buf.len(), V2_MIN_TLV_LEN + 4u64)?
+    b.buf.push_byte(PP2_TYPE_CRC32C)
+    b.buf.push_u16_be(4u16)
+    b.crc32c_val_offset = b.buf.len()
+    b.buf.push_u32_be(0u32)
+    b.has_crc32c = true
+}
+
+/// Finalizes the header, backpatching `length` and (if reserved) computing `PP2_TYPE_CRC32C`.
+pub fn ProxyV2Builder.finish(move b: ProxyV2Builder) -> Vec<u8> fails { ProxyError } {
+    if b.ssl_open {
+        fail .InvalidWriterInput
+    }
+    let payload_len: u64 = b.buf.len() - V2_MIN_HEADER_LEN
+    if payload_len > 65535u64 {
+        fail .PayloadTooLong { len: payload_len }
+    }
+    b.buf.put_u16_be(14u64, payload_len.to_u16())
+    if b.has_crc32c {
+        let crc: u32 = compute_v2_crc32c(b.buf.view_of(), b.crc32c_val_offset)?
+        b.buf.put_u32_be(b.crc32c_val_offset, crc)
+    }
+    std.bytes.Bytes.into_vec(move b.buf)
+}
+
+/// Appends a `PP2_TYPE_CRC32C` TLV (if not already reserved) and finalizes into `Vec<u8>`.
+pub fn ProxyV2Builder.finish_with_crc32c(move b: ProxyV2Builder) -> Vec<u8> fails { ProxyError } {
+    if !b.has_crc32c {
+        b.reserve_crc32c()?
+    }
+    b.finish()?
+}

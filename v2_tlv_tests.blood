@@ -1,0 +1,620 @@
+/// Comprehensive unit tests for HAProxy PROXY Protocol v2 (binary), TLVs, nested `PP2_TYPE_SSL`
+/// sub-TLVs, Castagnoli `PP2_TYPE_CRC32C` verification, AWS/Azure/GCP cloud vendor TLVs,
+/// unified auto-detection (`parse_header`, `ProxyHeaderIter`), and `SliceProxyV2Writer` / `ProxyV2Builder`.
+namespace proxy_protocol
+
+priv fn make_v2_prefix_bytes(rest: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + rest.len())
+    b.push_bytes(V2_SIGNATURE)
+    b.push_bytes(rest)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "v2_upstream_ppp_wire_vectors" {
+    let v1: Vec<u8> = make_v2_prefix_bytes([
+        0x21u8, 0x11u8, 0x00u8, 12u8,
+        127u8, 0u8, 0u8, 1u8,
+        127u8, 0u8, 0u8, 2u8,
+        0x00u8, 80u8,
+        0x01u8, 187u8,
+        42u8,
+    ])
+    let h1: V2HeaderView = parse_v2(v1.view_of())?
+    assert h1.consumed == 28u64
+    assert h1.version == 2u8
+    assert h1.command == .Proxy
+    assert h1.family == .Inet
+    assert h1.transport == .Stream
+    assert h1.payload_len == 12u16
+    assert h1.tlv_bytes.len() == 0u64
+    assert h1.address_bytes().len() == 12u64
+    assert v1[h1.consumed] == 42u8
+    match h1.addresses {
+        .Ipv4 { src_ip, dst_ip, src_port, dst_port } => {
+            assert src_ip == [127u8, 0u8, 0u8, 1u8]
+            assert dst_ip == [127u8, 0u8, 0u8, 2u8]
+            assert src_port == 80u16
+            assert dst_port == 443u16
+        }
+        _ => assert false
+    }
+
+    let v2: Vec<u8> = make_v2_prefix_bytes([
+        0x21u8, 0x21u8, 0x00u8, 45u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xF1u8,
+        0x00u8, 80u8,
+        0x01u8, 187u8,
+        0x01u8, 0x00u8, 0x01u8, 0x05u8,
+        0x04u8, 0x00u8, 0x02u8, 0x05u8, 0x05u8,
+        0x02u8, 0x00u8, 0x02u8, 0x05u8, 0x05u8,
+    ])
+    let h2: V2HeaderView = parse_v2(v2.view_of())?
+    assert h2.consumed == 61u64
+    assert h2.family == .Inet6
+    let it: TlvIter = h2.tlvs()
+    let .Some(t1) = it.next()? else { assert false; return }
+    assert t1.tlv_type == PP2_TYPE_ALPN
+    assert std.bytes.eq(t1.value, [5u8])
+    let .Some(t2) = it.next()? else { assert false; return }
+    assert t2.tlv_type == PP2_TYPE_NOOP
+    assert std.bytes.eq(t2.value, [5u8, 5u8])
+    assert it.next()? is .None
+
+    let v3: Vec<u8> = make_v2_prefix_bytes([0x20u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 80u8])
+    let h3: V2HeaderView = parse_v2(v3.view_of())?
+    assert h3.consumed == 16u64
+    assert h3.command == .Local
+    assert h3.family == .Unspec
+    assert h3.transport == .Dgram
+    assert h3.addresses is .Unspec
+    assert h3.tlv_bytes.len() == 0u64
+}
+
+test "v2_all_commands_families_transports_and_unix_paths" {
+    let cmds: [Command; 2] = [.Local, .Proxy]
+    let protos: [TransportProtocol; 3] = [.Unspec, .Stream, .Dgram]
+    for cmd in cmds {
+        for proto in protos {
+            let b0: ProxyV2Builder = ProxyV2Builder.new(cmd, proto, .Unspec)?
+            let raw0: Vec<u8> = b0.finish()?
+            let p0: V2HeaderView = parse_v2(raw0.view_of())?
+            assert p0.command == cmd && p0.family == .Unspec && p0.transport == proto && p0.consumed == 16u64
+
+            let src_path: Vec<u8> = std.bytes.of_str("/run/haproxy/client.sock")
+            let dst_path: Vec<u8> = std.bytes.of_str("/run/backend/app.sock")
+            let bu: ProxyV2Builder = ProxyV2Builder.new(
+                cmd,
+                proto,
+                .Unix { src: src_path.view_of(), dst: dst_path.view_of() },
+            )?
+            let rawu: Vec<u8> = bu.finish()?
+            assert rawu.len() == 232u64
+            let pu: V2HeaderView = parse_v2(rawu.view_of())?
+            assert pu.command == cmd && pu.family == .Unix && pu.transport == proto && pu.consumed == 232u64
+            match pu.addresses {
+                .Unix { src, dst } => {
+                    assert src.len() == 108u64
+                    assert dst.len() == 108u64
+                    assert std.bytes.eq(trim_cstr_bytes(src), src_path.view_of())
+                    assert std.bytes.eq(trim_cstr_bytes(dst), dst_path.view_of())
+                    assert src[107u64] == 0u8
+                    assert dst[107u64] == 0u8
+                }
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "v2_reject_invalid_header_fields" {
+    assert (try parse_v2([0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8, 0x01u8])) is .Err(.InvalidSignature)
+    assert (try parse_v2([0x50u8, 0x52u8, 0x4Fu8])) is .Err(.InvalidSignature)
+
+    let bad_ver: Vec<u8> = make_v2_prefix_bytes([0x11u8, 0x11u8, 0x00u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert (try parse_v2(bad_ver.view_of())) is .Err(.InvalidVersion { raw: 1u8 })
+
+    let bad_cmd: Vec<u8> = make_v2_prefix_bytes([0x23u8, 0x11u8, 0x00u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert (try parse_v2(bad_cmd.view_of())) is .Err(.InvalidCommand { raw: 3u8 })
+
+    let bad_fam: Vec<u8> = make_v2_prefix_bytes([0x21u8, 0x51u8, 0x00u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert (try parse_v2(bad_fam.view_of())) is .Err(.InvalidAddressFamily { raw: 5u8 })
+
+    let bad_tr: Vec<u8> = make_v2_prefix_bytes([0x20u8, 0x17u8, 0x00u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert (try parse_v2(bad_tr.view_of())) is .Err(.InvalidTransportProtocol { raw: 7u8 })
+
+    let short4: Vec<u8> = make_v2_prefix_bytes([0x21u8, 0x11u8, 0x00u8, 11u8])
+    assert (try parse_v2(short4.view_of())) is .Err(.InvalidAddress)
+    let short6: Vec<u8> = make_v2_prefix_bytes([0x21u8, 0x21u8, 0x00u8, 35u8])
+    assert (try parse_v2(short6.view_of())) is .Err(.InvalidAddress)
+    let shortu: Vec<u8> = make_v2_prefix_bytes([0x21u8, 0x31u8, 0x00u8, 215u8])
+    assert (try parse_v2(shortu.view_of())) is .Err(.InvalidAddress)
+}
+
+test "v2_incomplete_every_prefix_cut" {
+    let b: ProxyV2Builder = ProxyV2Builder.new(
+        .Proxy,
+        .Stream,
+        .Ipv4 {
+            src_ip: [10u8, 0u8, 0u8, 1u8],
+            dst_ip: [10u8, 0u8, 0u8, 2u8],
+            src_port: 12345u16,
+            dst_port: 443u16,
+        },
+    )?
+    b.alpn(std.bytes.of_str("h2").view_of())?
+    b.authority(std.bytes.of_str("api.example.com").view_of())?
+    let raw: Vec<u8> = b.finish_with_crc32c()?
+
+    let k: u64 = 0u64
+    while k < raw.len() {
+        let r: Result<V2HeaderView, ProxyError> = try parse_v2(raw.view_of()[0u64..k])
+        match r {
+            .Err(e) => {
+                assert e.is_incomplete()
+                assert !e.is_terminal()
+            }
+            .Ok(_) => assert false
+        }
+        k += 1u64
+    }
+    let ok: V2HeaderView = parse_v2_verified(raw.view_of())?
+    assert ok.consumed == raw.len()
+}
+
+test "v2_all_official_tlvs_and_ssl_sub_tlvs" {
+    let b: ProxyV2Builder = ProxyV2Builder.new(
+        .Proxy,
+        .Stream,
+        .Ipv6 {
+            src_ip: [0x20u8, 0x01u8, 0x0Du8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+            dst_ip: [0x20u8, 0x01u8, 0x0Du8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8],
+            src_port: 51234u16,
+            dst_port: 443u16,
+        },
+    )?
+    b.alpn(std.bytes.of_str("h2").view_of())?
+    b.authority(std.bytes.of_str("edge.example.org").view_of())?
+    b.noop(4u16)?
+    b.unique_id([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8])?
+    b.begin_ssl(PP2_CLIENT_SSL | PP2_CLIENT_CERT_CONN | PP2_CLIENT_CERT_SESS, 0u32)?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_VERSION, std.bytes.of_str("TLSv1.3").view_of())?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_CN, std.bytes.of_str("client.internal").view_of())?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_CIPHER, std.bytes.of_str("TLS_AES_256_GCM_SHA384").view_of())?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_SIG_ALG, std.bytes.of_str("SHA256").view_of())?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_KEY_ALG, std.bytes.of_str("RSA2048").view_of())?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_GROUP, std.bytes.of_str("X25519").view_of())?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_SIG_SCHEME, std.bytes.of_str("rsa_pss_rsae_sha256").view_of())?
+    b.end_ssl()?
+    b.netns(std.bytes.of_str("ns-prod-eu").view_of())?
+    let raw: Vec<u8> = b.finish_with_crc32c()?
+
+    let hdr: V2HeaderView = parse_v2_verified(raw.view_of())?
+    assert hdr.validate_tlvs()? == 7u64
+
+    let .Some(alpn) = hdr.alpn()? else { assert false; return }
+    assert std.bytes.eq(alpn, std.bytes.of_str("h2").view_of())
+
+    let .Some(auth) = hdr.authority()? else { assert false; return }
+    assert std.bytes.eq(auth, std.bytes.of_str("edge.example.org").view_of())
+
+    let .Some(uid) = hdr.unique_id()? else { assert false; return }
+    assert std.bytes.eq(uid, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8])
+
+    let .Some(netns) = hdr.netns()? else { assert false; return }
+    assert std.bytes.eq(netns, std.bytes.of_str("ns-prod-eu").view_of())
+
+    let .Some(ssl) = hdr.ssl()? else { assert false; return }
+    assert ssl.has_ssl()
+    assert ssl.has_cert_conn()
+    assert ssl.has_cert_sess()
+    assert ssl.is_verified()
+    assert ssl.verify == 0u32
+
+    let .Some(sv) = ssl.version()? else { assert false; return }
+    assert std.bytes.eq(sv, std.bytes.of_str("TLSv1.3").view_of())
+    let .Some(scn) = ssl.common_name()? else { assert false; return }
+    assert std.bytes.eq(scn, std.bytes.of_str("client.internal").view_of())
+    let .Some(scip) = ssl.cipher()? else { assert false; return }
+    assert std.bytes.eq(scip, std.bytes.of_str("TLS_AES_256_GCM_SHA384").view_of())
+    let .Some(ssig) = ssl.sig_alg()? else { assert false; return }
+    assert std.bytes.eq(ssig, std.bytes.of_str("SHA256").view_of())
+    let .Some(skey) = ssl.key_alg()? else { assert false; return }
+    assert std.bytes.eq(skey, std.bytes.of_str("RSA2048").view_of())
+    let .Some(sgrp) = ssl.group()? else { assert false; return }
+    assert std.bytes.eq(sgrp, std.bytes.of_str("X25519").view_of())
+    let .Some(ssch) = ssl.sig_scheme()? else { assert false; return }
+    assert std.bytes.eq(ssch, std.bytes.of_str("rsa_pss_rsae_sha256").view_of())
+
+    let sit: SslSubTlvIter = ssl.sub_tlvs()
+    let sub_count: u64 = 0u64
+    loop {
+        let .Some(sub) = sit.next()? else { break }
+        assert sub.kind.to_byte() == sub.raw_type
+        sub_count += 1u64
+    }
+    assert sub_count == 7u64
+    assert tlv_type_name(PP2_TYPE_SSL_GROUP) == "PP2_TYPE_SSL_GROUP"
+    assert tlv_type_name(PP2_TYPE_AWS) == "PP2_TYPE_AWS"
+}
+
+test "v2_crc32c_valid_and_every_byte_corruption_detected" {
+    assert std.hash.crc32c(std.bytes.of_str("123456789").view_of()) == 0xE306_9283u32
+
+    let b: ProxyV2Builder = ProxyV2Builder.new(
+        .Proxy,
+        .Stream,
+        .Ipv4 {
+            src_ip: [203u8, 0u8, 113u8, 5u8],
+            dst_ip: [198u8, 51u8, 100u8, 9u8],
+            src_port: 44321u16,
+            dst_port: 8443u16,
+        },
+    )?
+    b.alpn(std.bytes.of_str("http/1.1").view_of())?
+    b.reserve_crc32c()?
+    b.authority(std.bytes.of_str("shop.example.com").view_of())?
+    let raw: Vec<u8> = b.finish()?
+
+    let hdr: V2HeaderView = parse_v2(raw.view_of())?
+    let .Some(valid_crc) = hdr.verify_crc32c()? else { assert false; return }
+    assert valid_crc != 0u32
+
+    let mutated: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    for byte in raw.view_of() {
+        mutated.push(byte)
+    }
+
+    let crc_tlv: TlvView = match hdr.find_tlv(PP2_TYPE_CRC32C)? {
+        .Some(t) => t,
+        .None => { assert false; return }
+    }
+    let crc_type_off: u64 = hdr.tlv_base_offset + crc_tlv.offset_in_tlv_section
+    let crc_val_off: u64 = crc_type_off + V2_MIN_TLV_LEN
+
+    let idx: u64 = 0u64
+    while idx < mutated.len() {
+        let orig: u8 = mutated[idx]
+        mutated[idx] = orig ^ 0x01u8
+        if idx >= 16u64 && idx != crc_type_off {
+            let r: Result<Option<u32>, ProxyError> = try parse_v2(mutated.view_of())?.verify_crc32c()
+            match r {
+                .Err(.Crc32cMismatch { .. }) | .Err(.InvalidTlv { .. }) => ()
+                _ => assert false
+            }
+        } else {
+            // Flipping bytes 0..16 or the CRC TLV type byte still alters the CRC over the header!
+            let bad_crc: u32 = compute_v2_crc32c(mutated.view_of(), crc_val_off)?
+            assert bad_crc != valid_crc
+            if idx == crc_type_off {
+                assert parse_v2(mutated.view_of())?.verify_crc32c()? is .None
+            }
+        }
+        mutated[idx] = orig
+        idx += 1u64
+    }
+
+    let bad_len_b: ProxyV2Builder = ProxyV2Builder.new(.Local, .Unspec, .Unspec)?
+    bad_len_b.tlv(PP2_TYPE_CRC32C, [0x11u8, 0x22u8])?
+    let bad_len_raw: Vec<u8> = bad_len_b.finish()?
+    assert (try parse_v2(bad_len_raw.view_of())?.verify_crc32c()) is .Err(.InvalidTlv { tlv_type: 0x03u8, .. })
+}
+
+test "v2_cloud_vendor_tlvs_aws_azure_gcp" {
+    let b: ProxyV2Builder = ProxyV2Builder.new(
+        .Proxy,
+        .Stream,
+        .Ipv4 {
+            src_ip: [10u8, 1u8, 2u8, 3u8],
+            dst_ip: [10u8, 1u8, 2u8, 4u8],
+            src_port: 33445u16,
+            dst_port: 443u16,
+        },
+    )?
+    b.aws_vpce_id(std.bytes.of_str("vpce-0123456789abcdef0").view_of())?
+    b.azure_link_id(0x1234_5678u32)?
+    b.gcp_psc_connection_id(0x0123_4567_89AB_CDEFu64)?
+    let raw: Vec<u8> = b.finish_with_crc32c()?
+
+    let hdr: V2HeaderView = parse_v2_verified(raw.view_of())?
+
+    let .Some(aws) = hdr.aws()? else { assert false; return }
+    assert aws.subtype == PP2_SUBTYPE_AWS_VPCE_ID
+    let .Some(vpce) = aws.vpce_id() else { assert false; return }
+    assert std.bytes.eq(vpce, std.bytes.of_str("vpce-0123456789abcdef0").view_of())
+
+    let .Some(az) = hdr.azure()? else { assert false; return }
+    assert az.subtype == PP2_SUBTYPE_AZURE_PRIVATEENDPOINT_LINKID
+    assert az.link_id == 0x1234_5678u32
+    let .Some(az_raw) = hdr.find_tlv(PP2_TYPE_AZURE)? else { assert false; return }
+    assert std.bytes.eq(az_raw.value, [0x01u8, 0x78u8, 0x56u8, 0x34u8, 0x12u8])
+
+    let .Some(gcp) = hdr.gcp()? else { assert false; return }
+    assert gcp.psc_connection_id == 0x0123_4567_89AB_CDEFu64
+    let .Some(gcp_raw) = hdr.find_tlv(PP2_TYPE_GCP)? else { assert false; return }
+    assert std.bytes.eq(gcp_raw.value, [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8])
+
+    assert (try AwsTlvView.parse([])) is .Err(.InvalidTlv { .. })
+    assert (try AzureTlvView.parse([0x01u8, 0x00u8, 0x00u8, 0x00u8])) is .Err(.InvalidTlv { .. })
+    assert (try AzureTlvView.parse([0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])) is .Err(.InvalidTlv { .. })
+    assert (try GcpTlvView.parse([0u8; 7])) is .Err(.InvalidTlv { .. })
+}
+
+test "v2_malformed_tlv_leftovers_and_truncation" {
+    let it1: TlvIter = TlvIter.new([0x01u8])
+    assert (try it1.next()) is .Err(.InvalidTlv { .. })
+    assert it1.is_empty()
+
+    let it2: TlvIter = TlvIter.new([0x01u8, 0x00u8])
+    assert (try it2.next()) is .Err(.InvalidTlv { .. })
+
+    let partial: Vec<u8> = make_v2_prefix_bytes([
+        0x21u8, 0x11u8, 0x00u8, 15u8,
+        127u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 2u8, 0x00u8, 80u8, 0x01u8, 187u8,
+        0x01u8, 0x00u8, 0x01u8,
+    ])
+    let h: V2HeaderView = parse_v2(partial.view_of())?
+    let it: TlvIter = h.tlvs()
+    assert (try it.next()) is .Err(.InvalidTlv { tlv_type: 1u8, declared_len: 1u16, available: 0u64 })
+    assert it.next()? is .None
+
+    assert (try SslTlvView.parse([0x01u8, 0u8, 0u8, 0u8])) is .Err(.InvalidTlv { .. })
+    let bad_sub: SslTlvView = SslTlvView.parse([0x01u8, 0u8, 0u8, 0u8, 0u8, 0x21u8, 0x00u8, 0x05u8, 0x41u8])?
+    let sit: SslSubTlvIter = bad_sub.sub_tlvs()
+    assert (try sit.next()) is .Err(.InvalidTlv { tlv_type: 0x21u8, declared_len: 5u16, available: 1u64 })
+}
+
+test "v2_slice_writer_and_builder_bit_exact_parity_and_errors" {
+    let dst: [u8; 512] = [0u8; 512]
+    let w: SliceProxyV2Writer = SliceProxyV2Writer.new()
+    let addr: V2Addresses = .Ipv4 {
+        src_ip: [192u8, 0u8, 2u8, 10u8],
+        dst_ip: [198u8, 51u8, 100u8, 20u8],
+        src_port: 50000u16,
+        dst_port: 443u16,
+    }
+
+    w.begin(mut dst, .Proxy, .Stream, addr)?
+    w.write_alpn(mut dst, std.bytes.of_str("h2").view_of())?
+    w.write_authority(mut dst, std.bytes.of_str("edge.example.com").view_of())?
+    let sm: SslTlvMark = w.begin_ssl(mut dst, PP2_CLIENT_SSL, 0u32)?
+    w.write_ssl_sub_tlv(mut dst, PP2_TYPE_SSL_VERSION, std.bytes.of_str("TLSv1.3").view_of())?
+    w.write_ssl_sub_tlv(mut dst, PP2_TYPE_SSL_CIPHER, std.bytes.of_str("TLS_CHACHA20_POLY1305_SHA256").view_of())?
+    w.end_ssl(mut dst, sm)?
+    w.write_aws_vpce_id(mut dst, std.bytes.of_str("vpce-abc123").view_of())?
+    w.write_azure_link_id(mut dst, 987654321u32)?
+    w.write_gcp_psc_connection_id(mut dst, 1122334455667788u64)?
+    let n1: u64 = w.finish_with_crc32c(mut dst)?
+
+    let b: ProxyV2Builder = ProxyV2Builder.new(.Proxy, .Stream, addr)?
+    b.alpn(std.bytes.of_str("h2").view_of())?
+    b.authority(std.bytes.of_str("edge.example.com").view_of())?
+    b.begin_ssl(PP2_CLIENT_SSL, 0u32)?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_VERSION, std.bytes.of_str("TLSv1.3").view_of())?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_CIPHER, std.bytes.of_str("TLS_CHACHA20_POLY1305_SHA256").view_of())?
+    b.end_ssl()?
+    b.aws_vpce_id(std.bytes.of_str("vpce-abc123").view_of())?
+    b.azure_link_id(987654321u32)?
+    b.gcp_psc_connection_id(1122334455667788u64)?
+    let owned: Vec<u8> = b.finish_with_crc32c()?
+
+    assert n1 == owned.len()
+    assert std.bytes.eq(dst[0u64..n1], owned.view_of())
+    let parsed: V2HeaderView = parse_v2_verified(dst[0u64..n1])?
+    assert parsed.consumed == n1
+
+    let w2: SliceProxyV2Writer = SliceProxyV2Writer.new()
+    assert (try w2.finish(mut dst)) is .Err(.InvalidWriterInput)
+    w2.begin(mut dst, .Local, .Unspec, .Unspec)?
+    assert (try w2.begin(mut dst, .Local, .Unspec, .Unspec)) is .Err(.InvalidWriterInput)
+    w2.reserve_crc32c(mut dst)?
+    assert (try w2.reserve_crc32c(mut dst)) is .Err(.InvalidWriterInput)
+    let _ = w2.begin_ssl(mut dst, PP2_CLIENT_SSL, 0u32)?
+    assert (try w2.write_alpn(mut dst, [0x68u8, 0x32u8])) is .Err(.InvalidWriterInput)
+    assert (try w2.finish(mut dst)) is .Err(.InvalidWriterInput)
+
+    let tiny: [u8; 10] = [0u8; 10]
+    let w3: SliceProxyV2Writer = SliceProxyV2Writer.new()
+    assert (try w3.begin(mut tiny, .Local, .Unspec, .Unspec)) is .Err(.BufferTooSmall { .. })
+}
+
+test "unified_parse_header_and_mixed_stream_iter" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    stream.push_bytes(encode_v1(.Tcp4 {
+        src_ip: [10u8, 20u8, 30u8, 40u8],
+        dst_ip: [10u8, 20u8, 30u8, 41u8],
+        src_port: 11111u16,
+        dst_port: 80u16,
+    }).view_of())
+
+    let b2: ProxyV2Builder = ProxyV2Builder.new(.Proxy, .Stream, .Ipv4 {
+        src_ip: [1u8, 2u8, 3u8, 4u8],
+        dst_ip: [5u8, 6u8, 7u8, 8u8],
+        src_port: 22222u16,
+        dst_port: 443u16,
+    })?
+    b2.alpn(std.bytes.of_str("h2").view_of())?
+    stream.push_bytes(b2.finish_with_crc32c()?.view_of())
+
+    stream.push_bytes(encode_v1(.Unknown).view_of())
+
+    let b4: ProxyV2Builder = ProxyV2Builder.new(.Local, .Unspec, .Unspec)?
+    stream.push_bytes(b4.finish()?.view_of())
+
+    stream.push_bytes(encode_v1(.Tcp6 {
+        src_ip: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+        dst_ip: [0x20u8, 0x01u8, 0x0Du8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8],
+        src_port: 33333u16,
+        dst_port: 443u16,
+    }).view_of())
+
+    let b6: ProxyV2Builder = ProxyV2Builder.new(.Proxy, .Stream, .Unix {
+        src: std.bytes.of_str("/tmp/a.sock").view_of(),
+        dst: std.bytes.of_str("/tmp/b.sock").view_of(),
+    })?
+    b6.netns(std.bytes.of_str("default").view_of())?
+    stream.push_bytes(b6.finish_with_crc32c()?.view_of())
+
+    let it: ProxyHeaderIter = ProxyHeaderIter.new(stream.view_of())
+    let versions: Vec<u8> = []
+    loop {
+        let .Some(hdr) = it.next_verified()? else { break }
+        versions.push(hdr.version())
+        assert hdr.raw_bytes().len() == hdr.consumed()
+    }
+    assert it.is_empty()
+    assert it.position() == stream.len()
+    assert versions.len() == 6u64
+    assert versions[0u64] == 1u8
+    assert versions[1u64] == 2u8
+    assert versions[2u64] == 1u8
+    assert versions[3u64] == 2u8
+    assert versions[4u64] == 1u8
+    assert versions[5u64] == 2u8
+
+    let r_ok: Result<ProxyHeaderView, ProxyError> = parse_header_result(stream.view_of())
+    assert r_ok.is_ok()
+    assert parse_header_result([]).is_err()
+    assert (try parse_header([])) is .Err(.Incomplete { .. })
+    assert (try parse_header([0x47u8, 0x45u8, 0x54u8])) is .Err(.InvalidSignature)
+}
+
+test "v2_unspec_with_tlvs_and_crc32c" {
+    let b: ProxyV2Builder = ProxyV2Builder.new(.Local, .Unspec, .Unspec)?
+    b.unique_id([0x11u8, 0x22u8, 0x33u8, 0x44u8])?
+    b.noop(2u16)?
+    let raw: Vec<u8> = b.finish_with_crc32c()?
+
+    let h: V2HeaderView = parse_v2_verified(raw.view_of())?
+    assert h.family == .Unspec
+    assert h.address_bytes().len() == 0u64
+    assert h.validate_tlvs()? == 3u64
+    let .Some(uid) = h.unique_id()? else { assert false; return }
+    assert std.bytes.eq(uid, [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+    assert h.verify_crc32c()? is .Some(_)
+}
+
+test "v2_ssl_unverified_flags_and_unknown_sub_tlv" {
+    let b: ProxyV2Builder = ProxyV2Builder.new(.Proxy, .Stream, .Ipv4 {
+        src_ip: [127u8, 0u8, 0u8, 1u8],
+        dst_ip: [127u8, 0u8, 0u8, 1u8],
+        src_port: 40000u16,
+        dst_port: 443u16,
+    })?
+    // Non-zero OpenSSL verify code (e.g. X509_V_ERR_CERT_HAS_EXPIRED = 10)
+    b.begin_ssl(PP2_CLIENT_SSL, 10u32)?
+    b.ssl_sub_tlv(0x2Fu8, [0xAAu8, 0xBBu8])?
+    b.end_ssl()?
+    let raw: Vec<u8> = b.finish()?
+
+    let h: V2HeaderView = parse_v2_verified(raw.view_of())?
+    let .Some(ssl) = h.ssl()? else { assert false; return }
+    assert ssl.has_ssl()
+    assert !ssl.has_cert_conn()
+    assert !ssl.has_cert_sess()
+    assert !ssl.is_verified()
+    assert ssl.verify == 10u32
+    assert ssl.version()? is .None
+    assert ssl.common_name()? is .None
+    assert ssl.cipher()? is .None
+    let sit: SslSubTlvIter = ssl.sub_tlvs()
+    let .Some(sub) = sit.next()? else { assert false; return }
+    assert sub.kind == .Unknown { raw: 0x2Fu8 }
+    assert std.bytes.eq(sub.value, [0xAAu8, 0xBBu8])
+}
+
+test "v2_slice_writer_concatenated_headers_and_reset" {
+    let buf: [u8; 256] = [0u8; 256]
+    let w: SliceProxyV2Writer = SliceProxyV2Writer.new()
+
+    w.begin(mut buf, .Local, .Unspec, .Unspec)?
+    let n1: u64 = w.finish_with_crc32c(mut buf)?
+    assert n1 == 23u64
+
+    w.begin(mut buf, .Proxy, .Dgram, .Ipv4 {
+        src_ip: [192u8, 168u8, 1u8, 1u8],
+        dst_ip: [192u8, 168u8, 1u8, 2u8],
+        src_port: 5353u16,
+        dst_port: 53u16,
+    })?
+    w.write_noop(mut buf, 5u16)?
+    let n2: u64 = w.finish(mut buf)?
+    assert n2 == 36u64
+    assert w.written_len() == 59u64
+
+    let it: ProxyHeaderIter = ProxyHeaderIter.new(buf[0u64..w.written_len()])
+    let .Some(h1) = it.next_verified()? else { assert false; return }
+    assert h1.consumed() == 23u64
+    let .Some(h2) = it.next_verified()? else { assert false; return }
+    assert h2.consumed() == 36u64
+    assert it.next()? is .None
+
+    w.reset()
+    assert w.written_len() == 0u64
+}
+
+test "v2_unix_oversized_path_and_unknown_tlv_roundtrip" {
+    let over: [u8; 109] = [0x41u8; 109]
+    assert (try ProxyV2Builder.new(.Proxy, .Stream, .Unix { src: over, dst: [] })) is .Err(.InvalidWriterInput)
+
+    let b: ProxyV2Builder = ProxyV2Builder.new(.Proxy, .Stream, .Ipv4 {
+        src_ip: [8u8, 8u8, 8u8, 8u8],
+        dst_ip: [1u8, 1u8, 1u8, 1u8],
+        src_port: 53u16,
+        dst_port: 53000u16,
+    })?
+    b.tlv(0xE1u8, [0x10u8, 0x20u8, 0x30u8])?
+    let raw: Vec<u8> = b.finish()?
+    let h: V2HeaderView = parse_v2_verified(raw.view_of())?
+    assert h.alpn()? is .None
+    assert h.authority()? is .None
+    assert h.ssl()? is .None
+    assert h.aws()? is .None
+    assert h.azure()? is .None
+    assert h.gcp()? is .None
+    let it: TlvIter = h.tlvs()
+    assert !it.is_empty()
+    assert it.remaining().len() == 6u64
+    let .Some(tv) = it.next()? else { assert false; return }
+    let dec: ParsedTlv = tv.decode()?
+    match dec {
+        .Unknown { tlv_type, value } => {
+            assert tlv_type == 0xE1u8
+            assert std.bytes.eq(value, [0x10u8, 0x20u8, 0x30u8])
+        }
+        _ => assert false
+    }
+    assert it.is_empty()
+}
+
+test "unified_auto_detect_and_error_classification" {
+    // 1-byte 'P' -> Incomplete (could be v1)
+    let r_p: Result<ProxyHeaderView, ProxyError> = try parse_header([0x50u8])
+    match r_p {
+        .Err(e) => assert e.is_incomplete(),
+        .Ok(_) => assert false,
+    }
+    // 1-byte '\r' -> Incomplete (could be v2)
+    let r_cr: Result<ProxyHeaderView, ProxyError> = try parse_header([0x0Du8])
+    match r_cr {
+        .Err(e) => assert e.is_incomplete(),
+        .Ok(_) => assert false,
+    }
+    // TLS ClientHello byte 0x16 -> immediate terminal InvalidSignature
+    let r_tls: Result<ProxyHeaderView, ProxyError> = try parse_header([0x16u8, 0x03u8, 0x01u8])
+    match r_tls {
+        .Err(e) => {
+            assert e == .InvalidSignature
+            assert e.is_terminal()
+        }
+        .Ok(_) => assert false,
+    }
+    // V2 with bad CRC fails parse_header_verified with Crc32cMismatch
+    let b: ProxyV2Builder = ProxyV2Builder.new(.Local, .Unspec, .Unspec)?
+    b.tlv(PP2_TYPE_CRC32C, [0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+    let bad: Vec<u8> = b.finish()?
+    assert (try parse_header_verified(bad.view_of())) is .Err(.Crc32cMismatch { .. })
+}

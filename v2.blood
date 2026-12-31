@@ -1,0 +1,475 @@
+/// HAProxy PROXY Protocol v2 (binary format) zero-allocation parser, views, and validators.
+///
+/// Implements the complete HAProxy PROXY Protocol v2 binary wire layout:
+/// - 12-byte binary signature `\x0D\x0A\x0D\x0A\x00\x0D\x0AQUIT\x0A`
+/// - `ver_cmd` (`version == 2`, `Command.{Local = 0, Proxy = 1}`)
+/// - `fam_proto` (`AddressFamily.{Unspec, Inet, Inet6, Unix}` × `TransportProtocol.{Unspec, Stream, Dgram}`)
+/// - `length: u16` big-endian payload length
+/// - All address layouts: `Unspec` (0B), `Ipv4` (12B), `Ipv6` (36B), `Unix` (216B zero-copy views)
+/// - Zero-allocation `TlvIter`, `SslTlvView`, cloud vendor TLVs, and Castagnoli CRC-32C verification.
+namespace proxy_protocol
+
+/// Mandatory 12-byte binary signature for HAProxy PROXY Protocol v2.
+pub const V2_SIGNATURE: [u8; 12] = [
+    0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8, 0x00u8, 0x0Du8,
+    0x0Au8, 0x51u8, 0x55u8, 0x49u8, 0x54u8, 0x0Au8,
+]
+
+/// Length of the binary v2 signature (`12` bytes).
+pub const V2_SIGNATURE_LEN: u64 = 12u64
+
+/// Minimum length of any binary v2 header (`12` signature + `4` metadata bytes).
+pub const V2_MIN_HEADER_LEN: u64 = 16u64
+
+/// Expected protocol version nibble for PROXY Protocol v2 (`2`).
+pub const V2_VERSION: u8 = 2u8
+
+/// Wire address length in bytes for `AddressFamily.Inet` (IPv4: 4 + 4 + 2 + 2).
+pub const V2_IPV4_ADDR_LEN: u64 = 12u64
+
+/// Wire address length in bytes for `AddressFamily.Inet6` (IPv6: 16 + 16 + 2 + 2).
+pub const V2_IPV6_ADDR_LEN: u64 = 36u64
+
+/// Wire path length per endpoint for `AddressFamily.Unix` (`108` bytes each).
+pub const V2_UNIX_PATH_LEN: u64 = 108u64
+
+/// Total wire address length in bytes for `AddressFamily.Unix` (`108 + 108 = 216`).
+pub const V2_UNIX_ADDR_LEN: u64 = 216u64
+
+/// Binary v2 command (low 4 bits of byte 12).
+@derive(Copy, Eq, Show)
+pub enum Command {
+    /// Local connection (`0x0`, e.g. health check; endpoints are local).
+    Local
+    /// Proxied connection (`0x1`; endpoints represent the original client/server).
+    Proxy
+}
+
+@inline(always)
+pub fn Command.from_nibble(nibble: u8) -> Command fails { ProxyError } {
+    match nibble {
+        0x00u8 => .Local,
+        0x01u8 => .Proxy,
+        raw => fail .InvalidCommand { raw: raw },
+    }
+}
+
+@inline(always)
+pub fn Command.to_nibble(c: Command) -> u8 {
+    match c {
+        .Local => 0x00u8,
+        .Proxy => 0x01u8,
+    }
+}
+
+/// Binary v2 address family (high 4 bits of byte 13).
+@derive(Copy, Eq, Show)
+pub enum AddressFamily {
+    /// `AF_UNSPEC` (`0x0`): 0 address bytes.
+    Unspec
+    /// `AF_INET` (`0x1`): 12 address bytes (IPv4 src/dst + src/dst ports).
+    Inet
+    /// `AF_INET6` (`0x2`): 36 address bytes (IPv6 src/dst + src/dst ports).
+    Inet6
+    /// `AF_UNIX` (`0x3`): 216 address bytes (108B src + 108B dst socket paths).
+    Unix
+}
+
+@inline(always)
+pub fn AddressFamily.from_nibble(nibble: u8) -> AddressFamily fails { ProxyError } {
+    match nibble {
+        0x00u8 => .Unspec,
+        0x01u8 => .Inet,
+        0x02u8 => .Inet6,
+        0x03u8 => .Unix,
+        raw => fail .InvalidAddressFamily { raw: raw },
+    }
+}
+
+@inline(always)
+pub fn AddressFamily.to_nibble(f: AddressFamily) -> u8 {
+    match f {
+        .Unspec => 0x00u8,
+        .Inet => 0x01u8,
+        .Inet6 => 0x02u8,
+        .Unix => 0x03u8,
+    }
+}
+
+/// Returns the fixed address payload byte count (`0`, `12`, `36`, or `216`).
+@inline(always)
+pub fn AddressFamily.addr_len(f: AddressFamily) -> u64 {
+    match f {
+        .Unspec => 0u64,
+        .Inet => V2_IPV4_ADDR_LEN,
+        .Inet6 => V2_IPV6_ADDR_LEN,
+        .Unix => V2_UNIX_ADDR_LEN,
+    }
+}
+
+/// Binary v2 transport protocol (low 4 bits of byte 13).
+@derive(Copy, Eq, Show)
+pub enum TransportProtocol {
+    /// `UNSPEC` (`0x0`).
+    Unspec
+    /// `STREAM` (`0x1`, TCP / SOCK_STREAM).
+    Stream
+    /// `DGRAM` (`0x2`, UDP / SOCK_DGRAM).
+    Dgram
+}
+
+@inline(always)
+pub fn TransportProtocol.from_nibble(nibble: u8) -> TransportProtocol fails { ProxyError } {
+    match nibble {
+        0x00u8 => .Unspec,
+        0x01u8 => .Stream,
+        0x02u8 => .Dgram,
+        raw => fail .InvalidTransportProtocol { raw: raw },
+    }
+}
+
+@inline(always)
+pub fn TransportProtocol.to_nibble(p: TransportProtocol) -> u8 {
+    match p {
+        .Unspec => 0x00u8,
+        .Stream => 0x01u8,
+        .Dgram => 0x02u8,
+    }
+}
+
+/// Zero-allocation address payload for a PROXY Protocol v2 header.
+///
+/// For `Unix`, `src` and `dst` are zero-copy 108-byte views directly into the input buffer
+/// (or caller-supplied slices `<= 108` bytes when passed to writers, which zero-pad to 108 bytes).
+@derive(Copy)
+pub enum V2Addresses {
+    Unspec
+    Ipv4 {
+        pub src_ip: [u8; 4]
+        pub dst_ip: [u8; 4]
+        pub src_port: u16
+        pub dst_port: u16
+    }
+    Ipv6 {
+        pub src_ip: [u8; 16]
+        pub dst_ip: [u8; 16]
+        pub src_port: u16
+        pub dst_port: u16
+    }
+    Unix {
+        pub src: [u8]
+        pub dst: [u8]
+    }
+}
+
+/// Returns the `AddressFamily` corresponding to this `V2Addresses` variant.
+@inline(always)
+pub fn V2Addresses.address_family(a: V2Addresses) -> AddressFamily {
+    match a {
+        .Unspec => .Unspec,
+        .Ipv4 { .. } => .Inet,
+        .Ipv6 { .. } => .Inet6,
+        .Unix { .. } => .Unix,
+    }
+}
+
+/// Returns the fixed wire length in bytes (`0`, `12`, `36`, or `216`).
+@inline(always)
+pub fn V2Addresses.wire_len(a: V2Addresses) -> u64 {
+    a.address_family().addr_len()
+}
+
+/// Trims trailing NUL bytes starting from the first `0x00` in a 108-byte Unix socket path field.
+pub fn trim_cstr_bytes(raw: [u8]) -> [u8] from { raw } {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == 0u8 {
+            return raw[0u64..i]
+        }
+        i += 1u64
+    }
+    raw
+}
+
+/// Zero-allocation parsed view of a HAProxy PROXY Protocol v2 binary header.
+@derive(Copy)
+pub struct V2HeaderView {
+    /// Exact raw binary header bytes (`raw.len() == consumed == 16 + payload_len`).
+    pub raw: [u8]
+    /// Total bytes consumed from the input buffer (offset where TCP/TLS payload begins).
+    pub consumed: u64
+    /// Protocol version nibble (always `2`).
+    pub version: u8
+    /// `Command.Local` (`0`) or `Command.Proxy` (`1`).
+    pub command: Command
+    /// Address family (`Unspec`, `Inet`, `Inet6`, `Unix`).
+    pub family: AddressFamily
+    /// Transport protocol (`Unspec`, `Stream`, `Dgram`).
+    pub transport: TransportProtocol
+    /// Declared 16-bit big-endian payload length (`consumed - 16`).
+    pub payload_len: u16
+    /// Decoded address payload (`Unspec`, `Ipv4`, `Ipv6`, or `Unix`).
+    pub addresses: V2Addresses
+    /// Zero-copy slice of the TLV section following the address bytes.
+    pub tlv_bytes: [u8]
+    /// Byte offset where `tlv_bytes` begins within `raw` (`16 + family.addr_len()`).
+    pub tlv_base_offset: u64
+}
+
+/// Returns a zero-allocation iterator over all TLVs in this v2 header.
+@inline(always)
+pub fn V2HeaderView.tlvs(h: V2HeaderView) -> TlvIter from { h } {
+    TlvIter.new(h.tlv_bytes)
+}
+
+/// Returns the zero-copy raw address bytes (`raw[16..tlv_base_offset]`).
+@inline(always)
+pub fn V2HeaderView.address_bytes(h: V2HeaderView) -> [u8] from { h } {
+    h.raw[V2_MIN_HEADER_LEN..h.tlv_base_offset]
+}
+
+/// Walks all TLVs and, if `PP2_TYPE_CRC32C (0x03)` is present, verifies the 32-bit Castagnoli
+/// CRC-32C over the entire header with the 4 checksum bytes zeroed.
+///
+/// Returns `.Some(checksum)` if a valid CRC-32C TLV was verified, or `.None` if absent.
+/// Fails with `ProxyError.InvalidTlv` on malformed TLVs or `ProxyError.Crc32cMismatch` on mismatch.
+pub fn V2HeaderView.verify_crc32c(h: V2HeaderView) -> Option<u32> fails { ProxyError } {
+    let it: TlvIter = h.tlvs()
+    let found: Option<u32> = .None
+    loop {
+        let .Some(tlv) = it.next()? else { break }
+        if tlv.tlv_type == PP2_TYPE_CRC32C {
+            if tlv.value.len() != 4u64 {
+                fail .InvalidTlv {
+                    tlv_type: PP2_TYPE_CRC32C,
+                    declared_len: tlv.value.len().to_u16(),
+                    available: tlv.value.len(),
+                }
+            }
+            let expected: u32 = std.bytes.load_u32_be(tlv.value, 0u64)
+            let val_offset: u64 = h.tlv_base_offset + tlv.offset_in_tlv_section + V2_MIN_TLV_LEN
+            let actual: u32 = compute_v2_crc32c(h.raw, val_offset)?
+            if actual != expected {
+                fail .Crc32cMismatch { expected: expected, actual: actual }
+            }
+            found = .Some(expected)
+        }
+    }
+    found
+}
+
+/// Validates every TLV's framing, fixed-width formats (`CRC32C`, `SSL` + all nested sub-TLVs,
+/// `AWS`, `AZURE`, `GCP`), and CRC-32C integrity (if present). Returns the total top-level TLV count.
+pub fn V2HeaderView.validate_tlvs(h: V2HeaderView) -> u64 fails { ProxyError } {
+    let it: TlvIter = h.tlvs()
+    let count: u64 = 0u64
+    loop {
+        let .Some(tlv) = it.next()? else { break }
+        let decoded: ParsedTlv = tlv.decode()?
+        match decoded {
+            .Crc32c { checksum } => {
+                let val_offset: u64 = h.tlv_base_offset + tlv.offset_in_tlv_section + V2_MIN_TLV_LEN
+                let actual: u32 = compute_v2_crc32c(h.raw, val_offset)?
+                if actual != checksum {
+                    fail .Crc32cMismatch { expected: checksum, actual: actual }
+                }
+            }
+            .Ssl { ssl } => {
+                let sub_it: SslSubTlvIter = ssl.sub_tlvs()
+                loop {
+                    let .Some(_) = sub_it.next()? else { break }
+                }
+            }
+            _ => ()
+        }
+        count += 1u64
+    }
+    count
+}
+
+/// Finds the first TLV with the given `tlv_type` (zero-alloc).
+pub fn V2HeaderView.find_tlv(h: V2HeaderView, tlv_type: u8) -> Option<TlvView> from { h } fails { ProxyError } {
+    find_raw_tlv(h.tlv_bytes, tlv_type)?
+}
+
+/// Convenience zero-alloc accessor for `PP2_TYPE_ALPN (0x01)`.
+pub fn V2HeaderView.alpn(h: V2HeaderView) -> Option<[u8]> from { h } fails { ProxyError } {
+    match h.find_tlv(PP2_TYPE_ALPN)? {
+        .Some(t) => .Some(t.value),
+        .None => .None,
+    }
+}
+
+/// Convenience zero-alloc accessor for `PP2_TYPE_AUTHORITY (0x02)`.
+pub fn V2HeaderView.authority(h: V2HeaderView) -> Option<[u8]> from { h } fails { ProxyError } {
+    match h.find_tlv(PP2_TYPE_AUTHORITY)? {
+        .Some(t) => .Some(t.value),
+        .None => .None,
+    }
+}
+
+/// Convenience zero-alloc accessor for `PP2_TYPE_UNIQUE_ID (0x05)`.
+pub fn V2HeaderView.unique_id(h: V2HeaderView) -> Option<[u8]> from { h } fails { ProxyError } {
+    match h.find_tlv(PP2_TYPE_UNIQUE_ID)? {
+        .Some(t) => .Some(t.value),
+        .None => .None,
+    }
+}
+
+/// Convenience zero-alloc accessor for `PP2_TYPE_NETNS (0x30)`.
+pub fn V2HeaderView.netns(h: V2HeaderView) -> Option<[u8]> from { h } fails { ProxyError } {
+    match h.find_tlv(PP2_TYPE_NETNS)? {
+        .Some(t) => .Some(t.value),
+        .None => .None,
+    }
+}
+
+/// Convenience zero-alloc accessor for `PP2_TYPE_SSL (0x20)`.
+pub fn V2HeaderView.ssl(h: V2HeaderView) -> Option<SslTlvView> from { h } fails { ProxyError } {
+    match h.find_tlv(PP2_TYPE_SSL)? {
+        .Some(t) => .Some(SslTlvView.parse(t.value)?),
+        .None => .None,
+    }
+}
+
+/// Convenience zero-alloc accessor for AWS PrivateLink TLV (`0xEA`).
+pub fn V2HeaderView.aws(h: V2HeaderView) -> Option<AwsTlvView> from { h } fails { ProxyError } {
+    match h.find_tlv(PP2_TYPE_AWS)? {
+        .Some(t) => .Some(AwsTlvView.parse(t.value)?),
+        .None => .None,
+    }
+}
+
+/// Convenience zero-alloc accessor for Azure Private Link Service TLV (`0xEE`).
+pub fn V2HeaderView.azure(h: V2HeaderView) -> Option<AzureTlvView> fails { ProxyError } {
+    match h.find_tlv(PP2_TYPE_AZURE)? {
+        .Some(t) => .Some(AzureTlvView.parse(t.value)?),
+        .None => .None,
+    }
+}
+
+/// Convenience zero-alloc accessor for GCP Private Service Connect TLV (`0xE0`).
+pub fn V2HeaderView.gcp(h: V2HeaderView) -> Option<GcpTlvView> fails { ProxyError } {
+    match h.find_tlv(PP2_TYPE_GCP)? {
+        .Some(t) => .Some(GcpTlvView.parse(t.value)?),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Binary V2 Header Parser
+// ---------------------------------------------------------------------------
+
+/// Parses a single HAProxy PROXY Protocol v2 binary header from the start of `buf`.
+///
+/// TLVs are exposed lazily via `hdr.tlvs()` (matching `ppp::v2::Header`); call
+/// `hdr.verify_crc32c()`, `hdr.validate_tlvs()`, or `parse_v2_verified(buf)` for eager
+/// TLV and CRC-32C validation.
+pub fn parse_v2(buf: [u8]) -> V2HeaderView from { buf } fails { ProxyError } {
+    let n: u64 = buf.len()
+    if n == 0u64 {
+        fail .Incomplete { needed: V2_MIN_HEADER_LEN, available: 0u64 }
+    }
+
+    // 1. Validate 12-byte binary signature byte-by-byte so non-matching prefixes fail immediately.
+    let sig_check: u64 = if n < V2_SIGNATURE_LEN { n } else { V2_SIGNATURE_LEN }
+    let i: u64 = 0u64
+    while i < sig_check {
+        if buf[i] != V2_SIGNATURE[i] {
+            fail .InvalidSignature
+        }
+        i += 1u64
+    }
+    if n < V2_MIN_HEADER_LEN {
+        fail .Incomplete { needed: V2_MIN_HEADER_LEN, available: n }
+    }
+
+    // 2. Decode ver_cmd (byte 12) and fam_proto (byte 13).
+    let ver_cmd: u8 = buf[12u64]
+    let ver: u8 = (ver_cmd >> 4u8) & 0x0Fu8
+    if ver != V2_VERSION {
+        fail .InvalidVersion { raw: ver }
+    }
+    let command: Command = Command.from_nibble(ver_cmd & 0x0Fu8)?
+
+    let fam_proto: u8 = buf[13u64]
+    let family: AddressFamily = AddressFamily.from_nibble((fam_proto >> 4u8) & 0x0Fu8)?
+    let transport: TransportProtocol = TransportProtocol.from_nibble(fam_proto & 0x0Fu8)?
+
+    // 3. Decode payload length (bytes 14..16 BE) and validate bounds.
+    let payload_len_u16: u16 = std.bytes.load_u16_be(buf, 14u64)
+    let payload_len: u64 = payload_len_u16.to_u64()
+    let addr_len: u64 = family.addr_len()
+    if payload_len < addr_len {
+        fail .InvalidAddress
+    }
+    let total_len: u64 = V2_MIN_HEADER_LEN + payload_len
+    if n < total_len {
+        fail .Incomplete { needed: total_len, available: n }
+    }
+
+    // 4. Decode addresses.
+    let tlv_base: u64 = V2_MIN_HEADER_LEN + addr_len
+    let addresses: V2Addresses = match family {
+        .Unspec => .Unspec,
+        .Inet => {
+            let src_ip: [u8; 4] = [buf[16u64], buf[17u64], buf[18u64], buf[19u64]]
+            let dst_ip: [u8; 4] = [buf[20u64], buf[21u64], buf[22u64], buf[23u64]]
+            let src_port: u16 = std.bytes.load_u16_be(buf, 24u64)
+            let dst_port: u16 = std.bytes.load_u16_be(buf, 26u64)
+            .Ipv4 {
+                src_ip: src_ip,
+                dst_ip: dst_ip,
+                src_port: src_port,
+                dst_port: dst_port,
+            }
+        }
+        .Inet6 => {
+            let src_ip: [u8; 16] = [
+                buf[16u64], buf[17u64], buf[18u64], buf[19u64],
+                buf[20u64], buf[21u64], buf[22u64], buf[23u64],
+                buf[24u64], buf[25u64], buf[26u64], buf[27u64],
+                buf[28u64], buf[29u64], buf[30u64], buf[31u64],
+            ]
+            let dst_ip: [u8; 16] = [
+                buf[32u64], buf[33u64], buf[34u64], buf[35u64],
+                buf[36u64], buf[37u64], buf[38u64], buf[39u64],
+                buf[40u64], buf[41u64], buf[42u64], buf[43u64],
+                buf[44u64], buf[45u64], buf[46u64], buf[47u64],
+            ]
+            let src_port: u16 = std.bytes.load_u16_be(buf, 48u64)
+            let dst_port: u16 = std.bytes.load_u16_be(buf, 50u64)
+            .Ipv6 {
+                src_ip: src_ip,
+                dst_ip: dst_ip,
+                src_port: src_port,
+                dst_port: dst_port,
+            }
+        }
+        .Unix => .Unix {
+            src: buf[16u64..124u64],
+            dst: buf[124u64..232u64],
+        },
+    }
+
+    V2HeaderView {
+        raw: buf[0u64..total_len],
+        consumed: total_len,
+        version: ver,
+        command: command,
+        family: family,
+        transport: transport,
+        payload_len: payload_len_u16,
+        addresses: addresses,
+        tlv_bytes: buf[tlv_base..total_len],
+        tlv_base_offset: tlv_base,
+    }
+}
+
+/// Parses a binary v2 header and eagerly validates all TLVs, nested SSL sub-TLVs, and CRC-32C.
+pub fn parse_v2_verified(buf: [u8]) -> V2HeaderView from { buf } fails { ProxyError } {
+    let hdr: V2HeaderView = parse_v2(buf)?
+    let _ = hdr.validate_tlvs()?
+    hdr
+}

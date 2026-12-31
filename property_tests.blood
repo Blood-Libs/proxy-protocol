@@ -1,0 +1,472 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `parse_header`,
+/// `ProxyHeaderIter`, `TlvIter`, `SslSubTlvIter`, `verify_crc32c`, `encode_v1_into`,
+/// and `SliceProxyV2Writer`, plus `std.Tape` randomized property tests and zero-trap fuzzing.
+namespace proxy_protocol
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_walk(stream: [u8]) -> u64 fails { ProxyError } {
+    let it: ProxyHeaderIter = ProxyHeaderIter.new(stream)
+    let acc: u64 = 0u64
+    loop {
+        let .Some(hdr) = it.next_verified()? else { break }
+        acc = acc + hdr.version().to_u64() + hdr.consumed()
+        match hdr {
+            .V1(v1) => {
+                match v1.addresses {
+                    .Tcp4 { src_ip, dst_ip, src_port, dst_port } => {
+                        acc = acc + src_ip[0u64].to_u64() + dst_ip[3u64].to_u64()
+                            + src_port.to_u64() + dst_port.to_u64()
+                    }
+                    .Tcp6 { src_ip, dst_ip, src_port, dst_port } => {
+                        acc = acc + src_ip[0u64].to_u64() + dst_ip[15u64].to_u64()
+                            + src_port.to_u64() + dst_port.to_u64()
+                    }
+                    .Unknown => {
+                        acc = acc + v1.addresses_bytes().len()
+                    }
+                }
+            }
+            .V2(v2) => {
+                let _ = v2.verify_crc32c()?
+                let tit: TlvIter = v2.tlvs()
+                loop {
+                    let .Some(tlv) = tit.next()? else { break }
+                    let dec: ParsedTlv = tlv.decode()?
+                    match dec {
+                        .Alpn { value } | .Authority { value } | .Noop { value }
+                        | .UniqueId { value } | .Netns { value } | .Unknown { value, .. } => {
+                            acc = acc + value.len()
+                        }
+                        .Crc32c { checksum } => {
+                            acc = acc + checksum.to_u64()
+                        }
+                        .Ssl { ssl } => {
+                            acc = acc + ssl.client_flags.to_u64() + ssl.verify.to_u64()
+                            let sit: SslSubTlvIter = ssl.sub_tlvs()
+                            loop {
+                                let .Some(sub) = sit.next()? else { break }
+                                acc = acc + sub.raw_type.to_u64() + sub.value.len()
+                            }
+                        }
+                        .Aws { aws } => {
+                            acc = acc + aws.subtype.to_u64() + aws.payload.len()
+                        }
+                        .Azure { azure } => {
+                            acc = acc + azure.link_id.to_u64()
+                        }
+                        .Gcp { gcp } => {
+                            acc = acc + gcp.psc_connection_id
+                        }
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_encode_and_roundtrip() -> u64 fails { ProxyError } {
+    let buf: [u8; 768] = [0u8; 768]
+    let pos: u64 = 0u64
+
+    let n1: u64 = encode_v1_into(
+        .Tcp4 {
+            src_ip: [192u8, 168u8, 10u8, 1u8],
+            dst_ip: [10u8, 0u8, 0u8, 5u8],
+            src_port: 54321u16,
+            dst_port: 443u16,
+        },
+        mut buf[pos..768u64],
+    )?
+    pos += n1
+
+    let n2: u64 = encode_v1_into(
+        .Tcp6 {
+            src_ip: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 203u8, 0u8, 113u8, 7u8],
+            dst_ip: [0x20u8, 0x01u8, 0x0Du8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+            src_port: 1234u16,
+            dst_port: 8443u16,
+        },
+        mut buf[pos..768u64],
+    )?
+    pos += n2
+
+    let n3: u64 = encode_v1_into(.Unknown, mut buf[pos..768u64])?
+    pos += n3
+
+    let w: SliceProxyV2Writer = SliceProxyV2Writer.new_at(pos)
+    w.begin(
+        mut buf,
+        .Proxy,
+        .Stream,
+        .Ipv4 {
+            src_ip: [198u8, 51u8, 100u8, 42u8],
+            dst_ip: [198u8, 51u8, 100u8, 1u8],
+            src_port: 49152u16,
+            dst_port: 443u16,
+        },
+    )?
+    let alpn_h2: [u8; 2] = [0x68u8, 0x32u8]
+    w.write_alpn(mut buf, alpn_h2)?
+    let auth_host: [u8; 7] = [0x61u8, 0x70u8, 0x69u8, 0x2Eu8, 0x64u8, 0x65u8, 0x76u8]
+    w.write_authority(mut buf, auth_host)?
+    w.write_noop(mut buf, 3u16)?
+    let sm: SslTlvMark = w.begin_ssl(mut buf, PP2_CLIENT_SSL | PP2_CLIENT_CERT_CONN, 0u32)?
+    let tls13: [u8; 7] = [0x54u8, 0x4Cu8, 0x53u8, 0x76u8, 0x31u8, 0x2Eu8, 0x33u8]
+    w.write_ssl_sub_tlv(mut buf, PP2_TYPE_SSL_VERSION, tls13)?
+    let cn: [u8; 3] = [0x63u8, 0x6Eu8, 0x31u8]
+    w.write_ssl_sub_tlv(mut buf, PP2_TYPE_SSL_CN, cn)?
+    w.end_ssl(mut buf, sm)?
+    let vpce: [u8; 9] = [0x76u8, 0x70u8, 0x63u8, 0x65u8, 0x2Du8, 0x31u8, 0x32u8, 0x33u8, 0x34u8]
+    w.write_aws_vpce_id(mut buf, vpce)?
+    w.write_azure_link_id(mut buf, 0xCAFE_BABEu32)?
+    w.write_gcp_psc_connection_id(mut buf, 0x0102_0304_0506_0708u64)?
+    let _ = w.finish_with_crc32c(mut buf)?
+
+    let sock_a: [u8; 6] = [0x2Fu8, 0x61u8, 0x2Eu8, 0x73u8, 0x6Fu8, 0x63u8]
+    let sock_b: [u8; 6] = [0x2Fu8, 0x62u8, 0x2Eu8, 0x73u8, 0x6Fu8, 0x63u8]
+    w.begin(mut buf, .Proxy, .Stream, .Unix { src: sock_a, dst: sock_b })?
+    let _ = w.finish_with_crc32c(mut buf)?
+
+    let total: u64 = w.written_len()
+    zero_alloc_stream_walk(buf[0u64..total])?
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_typed_accessors(raw: [u8]) -> u64 fails { ProxyError } {
+    let hdr: V2HeaderView = parse_v2_verified(raw)?
+    let acc: u64 = hdr.consumed
+    if hdr.alpn()? is .Some(a) { acc = acc + a.len() }
+    if hdr.authority()? is .Some(a) { acc = acc + a.len() }
+    if hdr.unique_id()? is .Some(u) { acc = acc + u.len() }
+    if hdr.netns()? is .Some(n) { acc = acc + n.len() }
+    if hdr.ssl()? is .Some(s) {
+        if s.version()? is .Some(v) { acc = acc + v.len() }
+        if s.common_name()? is .Some(c) { acc = acc + c.len() }
+        if s.cipher()? is .Some(ci) { acc = acc + ci.len() }
+    }
+    if hdr.aws()? is .Some(aws) {
+        if aws.vpce_id() is .Some(v) { acc = acc + v.len() }
+    }
+    if hdr.azure()? is .Some(az) { acc = acc + az.link_id.to_u64() }
+    if hdr.gcp()? is .Some(gcp) { acc = acc + gcp.psc_connection_id }
+    acc
+}
+
+test "budget_zero_alloc_full_codec_parse_iterate_verify_and_write" {
+    let acc: u64 = zero_alloc_encode_and_roundtrip()?
+    assert acc > 0u64
+}
+
+test "budget_zero_alloc_v2_typed_accessors" {
+    let b: ProxyV2Builder = ProxyV2Builder.new(.Proxy, .Stream, .Ipv4 {
+        src_ip: [1u8, 2u8, 3u8, 4u8],
+        dst_ip: [5u8, 6u8, 7u8, 8u8],
+        src_port: 1234u16,
+        dst_port: 443u16,
+    })?
+    b.alpn(std.bytes.of_str("h2").view_of())?
+    b.authority(std.bytes.of_str("host.local").view_of())?
+    b.unique_id([1u8, 2u8, 3u8, 4u8])?
+    b.netns(std.bytes.of_str("ns0").view_of())?
+    b.begin_ssl(PP2_CLIENT_SSL, 0u32)?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_VERSION, std.bytes.of_str("TLSv1.3").view_of())?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_CN, std.bytes.of_str("peer").view_of())?
+    b.ssl_sub_tlv(PP2_TYPE_SSL_CIPHER, std.bytes.of_str("AES256").view_of())?
+    b.end_ssl()?
+    b.aws_vpce_id(std.bytes.of_str("vpce-999").view_of())?
+    b.azure_link_id(42u32)?
+    b.gcp_psc_connection_id(99u64)?
+    let raw: Vec<u8> = b.finish_with_crc32c()?
+
+    let acc: u64 = zero_alloc_typed_accessors(raw.view_of())?
+    assert acc > raw.len()
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip Tests & Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+priv fn draw_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+priv fn draw_u16(mut t: std.Tape) -> u16 {
+    t.pick(65536u64).to_u16()
+}
+
+priv fn draw_ipv4(mut t: std.Tape) -> [u8; 4] {
+    [draw_u8(mut t), draw_u8(mut t), draw_u8(mut t), draw_u8(mut t)]
+}
+
+priv fn draw_ipv6(mut t: std.Tape) -> [u8; 16] {
+    let mode: u64 = t.pick(4u64)
+    if mode == 0u64 {
+        let v4: [u8; 4] = draw_ipv4(mut t)
+        return [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0xFFu8, 0xFFu8, v4[0u64], v4[1u64], v4[2u64], v4[3u64],
+        ]
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let g: u64 = 0u64
+    while g < 8u64 {
+        if mode == 1u64 && t.pick(2u64) == 0u64 {
+            out[g * 2u64] = 0u8
+            out[g * 2u64 + 1u64] = 0u8
+        } else {
+            out[g * 2u64] = draw_u8(mut t)
+            out[g * 2u64 + 1u64] = draw_u8(mut t)
+        }
+        g += 1u64
+    }
+    out
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(draw_u8(mut t))
+        i += 1u64
+    }
+    out
+}
+
+test "property_v1_roundtrip_and_prefix_incompleteness" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let scratch: [u8; 107] = [0u8; 107]
+    for _ in 0u64..16u64 {
+        let kind: u64 = t.pick(3u64)
+        let addr: V1Addresses = if kind == 0u64 {
+            .Unknown
+        } else if kind == 1u64 {
+            .Tcp4 {
+                src_ip: draw_ipv4(mut t),
+                dst_ip: draw_ipv4(mut t),
+                src_port: draw_u16(mut t),
+                dst_port: draw_u16(mut t),
+            }
+        } else {
+            .Tcp6 {
+                src_ip: draw_ipv6(mut t),
+                dst_ip: draw_ipv6(mut t),
+                src_port: draw_u16(mut t),
+                dst_port: draw_u16(mut t),
+            }
+        }
+
+        let n: u64 = encode_v1_into(addr, mut scratch)?
+        assert n <= V1_MAX_LEN
+        let owned: Vec<u8> = encode_v1(addr)
+        assert std.bytes.eq(scratch[0u64..n], owned.view_of())
+
+        let hdr: ProxyHeaderView = parse_header(scratch[0u64..n])?
+        assert hdr.version() == 1u8
+        assert hdr.consumed() == n
+        let .Some(v1) = hdr.as_v1() else { assert false; return }
+        assert v1.addresses == addr
+
+        let cut: u64 = t.pick(n)
+        let r_cut: Result<ProxyHeaderView, ProxyError> = try parse_header(scratch[0u64..cut])
+        match r_cut {
+            .Err(e) => assert e.is_incomplete(),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "property_v2_roundtrip_tlvs_ssl_cloud_crc32c_writer_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let dst: [u8; 1024] = [0u8; 1024]
+    for _ in 0u64..16u64 {
+        let cmd: Command = if t.pick(2u64) == 0u64 { .Local } else { .Proxy }
+        let tr: TransportProtocol = match t.pick(3u64) {
+            0u64 => .Unspec,
+            1u64 => .Stream,
+            _ => .Dgram,
+        }
+        let fam_idx: u64 = t.pick(4u64)
+        let unix_src: Vec<u8> = draw_bytes(mut t, 48u64)
+        let unix_dst: Vec<u8> = draw_bytes(mut t, 48u64)
+        let addr: V2Addresses = if fam_idx == 0u64 {
+            .Unspec
+        } else if fam_idx == 1u64 {
+            .Ipv4 {
+                src_ip: draw_ipv4(mut t),
+                dst_ip: draw_ipv4(mut t),
+                src_port: draw_u16(mut t),
+                dst_port: draw_u16(mut t),
+            }
+        } else if fam_idx == 2u64 {
+            .Ipv6 {
+                src_ip: draw_ipv6(mut t),
+                dst_ip: draw_ipv6(mut t),
+                src_port: draw_u16(mut t),
+                dst_port: draw_u16(mut t),
+            }
+        } else {
+            .Unix { src: unix_src.view_of(), dst: unix_dst.view_of() }
+        }
+
+        let alpn: Vec<u8> = draw_bytes(mut t, 12u64)
+        let auth: Vec<u8> = draw_bytes(mut t, 24u64)
+        let ssl_ver: Vec<u8> = draw_bytes(mut t, 10u64)
+        let ssl_cn: Vec<u8> = draw_bytes(mut t, 16u64)
+        let vpce: Vec<u8> = draw_bytes(mut t, 20u64)
+        let az_id: u32 = (draw_u16(mut t).to_u32() << 16u32) | draw_u16(mut t).to_u32()
+        let gcp_id: u64 = (az_id.to_u64() << 32u64) | draw_u16(mut t).to_u64()
+        let with_crc: bool = t.pick(2u64) == 1u64
+        let with_ssl: bool = t.pick(2u64) == 1u64
+        let with_cloud: bool = t.pick(2u64) == 1u64
+        let noop_pad: u16 = t.pick(8u64).to_u16()
+
+        let w: SliceProxyV2Writer = SliceProxyV2Writer.new()
+        w.begin(mut dst, cmd, tr, addr)?
+        let b: ProxyV2Builder = ProxyV2Builder.new(cmd, tr, addr)?
+
+        let expected_tlvs: u64 = 0u64
+        if alpn.len() > 0u64 {
+            w.write_alpn(mut dst, alpn.view_of())?
+            b.alpn(alpn.view_of())?
+            expected_tlvs += 1u64
+        }
+        if auth.len() > 0u64 {
+            w.write_authority(mut dst, auth.view_of())?
+            b.authority(auth.view_of())?
+            expected_tlvs += 1u64
+        }
+        if noop_pad > 0u16 {
+            w.write_noop(mut dst, noop_pad)?
+            b.noop(noop_pad)?
+            expected_tlvs += 1u64
+        }
+        if with_ssl {
+            let flags: u8 = t.pick(8u64).to_u8()
+            let verify: u32 = t.pick(3u64).to_u32()
+            let sm: SslTlvMark = w.begin_ssl(mut dst, flags, verify)?
+            w.write_ssl_sub_tlv(mut dst, PP2_TYPE_SSL_VERSION, ssl_ver.view_of())?
+            w.write_ssl_sub_tlv(mut dst, PP2_TYPE_SSL_CN, ssl_cn.view_of())?
+            w.end_ssl(mut dst, sm)?
+
+            b.begin_ssl(flags, verify)?
+            b.ssl_sub_tlv(PP2_TYPE_SSL_VERSION, ssl_ver.view_of())?
+            b.ssl_sub_tlv(PP2_TYPE_SSL_CN, ssl_cn.view_of())?
+            b.end_ssl()?
+            expected_tlvs += 1u64
+        }
+        if with_cloud {
+            w.write_aws_vpce_id(mut dst, vpce.view_of())?
+            w.write_azure_link_id(mut dst, az_id)?
+            w.write_gcp_psc_connection_id(mut dst, gcp_id)?
+
+            b.aws_vpce_id(vpce.view_of())?
+            b.azure_link_id(az_id)?
+            b.gcp_psc_connection_id(gcp_id)?
+            expected_tlvs += 3u64
+        }
+
+        let n: u64 = if with_crc {
+            expected_tlvs += 1u64
+            w.finish_with_crc32c(mut dst)?
+        } else {
+            w.finish(mut dst)?
+        }
+        let owned: Vec<u8> = if with_crc {
+            b.finish_with_crc32c()?
+        } else {
+            b.finish()?
+        }
+
+        assert n == owned.len()
+        assert std.bytes.eq(dst[0u64..n], owned.view_of())
+
+        let hdr: ProxyHeaderView = parse_header_verified(dst[0u64..n])?
+        assert hdr.version() == 2u8
+        assert hdr.consumed() == n
+        let .Some(v2) = hdr.as_v2() else { assert false; return }
+        assert v2.command == cmd
+        assert v2.transport == tr
+        assert v2.family == addr.address_family()
+        assert v2.validate_tlvs()? == expected_tlvs
+
+        if with_crc {
+            assert v2.verify_crc32c()? is .Some(_)
+        } else {
+            assert v2.verify_crc32c()? is .None
+        }
+        if with_cloud {
+            let .Some(az) = v2.azure()? else { assert false; return }
+            assert az.link_id == az_id
+            let .Some(gcp) = v2.gcp()? else { assert false; return }
+            assert gcp.psc_connection_id == gcp_id
+        }
+    }
+}
+
+test "fuzz_zero_traps_arbitrary_and_prefix_mutated_bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let completed: u64 = 0u64
+    for _ in 0u64..32u64 {
+        let mode: u64 = t.pick(4u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        if mode == 1u64 {
+            buf.push_bytes(V1_PREFIX_BYTES)
+        } else if mode == 2u64 {
+            buf.push_bytes(V2_SIGNATURE)
+        } else if mode == 3u64 {
+            buf.push_bytes(V2_SIGNATURE)
+            buf.push_byte(0x21u8)
+            buf.push_byte(((t.pick(4u64) << 4u64) | t.pick(3u64)).to_u8())
+        }
+        let body: Vec<u8> = draw_bytes(mut t, 140u64)
+        buf.push_bytes(body.view_of())
+
+        let slice: [u8] = buf.view_of()
+        let _ = try parse_header(slice)
+        let _ = try parse_header_verified(slice)
+        let _ = try parse_v1(slice)
+        let _ = try parse_v2(slice)
+        let _ = try parse_v2_verified(slice)
+
+        let it: ProxyHeaderIter = ProxyHeaderIter.new(slice)
+        let steps: u64 = 0u64
+        while steps < 8u64 {
+            let step: Result<Option<ProxyHeaderView>, ProxyError> = try it.next()
+            match step {
+                .Ok(.Some(h)) => {
+                    assert h.consumed() > 0u64
+                    if h is .V2(v2) {
+                        let _ = try v2.verify_crc32c()
+                        let _ = try v2.validate_tlvs()
+                    }
+                }
+                .Ok(.None) | .Err(_) => break,
+            }
+            steps += 1u64
+        }
+
+        let tit: TlvIter = TlvIter.new(slice)
+        let tsteps: u64 = 0u64
+        while tsteps < 16u64 {
+            match try tit.next() {
+                .Ok(.Some(tv)) => {
+                    let _ = try tv.decode()
+                }
+                .Ok(.None) | .Err(_) => break,
+            }
+            tsteps += 1u64
+        }
+        completed += 1u64
+    }
+    assert completed == 32u64
+}
