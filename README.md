@@ -153,6 +153,27 @@ let _ = out[0u64..written]
   and zero-copy slices so `parse_v2` returns an ergonomic `@derive(Copy)` value without heap allocation.
 - Network socket I/O is intentionally excluded (`caps: []`, freestanding `wasm32-unknown-unknown`).
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `ppp` 2.3.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`2577078181244483498`), ABBA interleaving, and `5×` liveness gates. Full harness and all 200 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 198-proxy-protocol Benchmark Workload (HAProxy PROXY Protocol v1 & v2)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.205 ms/call | 0.240 ms/call | **Blood 1.17× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1868 KiB | 2212 KiB | -16% |
+| **Native ELF binary** (stripped release) | 155.6 KiB | 310.7 KiB | -50% |
+| **Release build time** (cold) | 1.6s | 4.4s | 2.8× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.227 ms/call | 0.345 ms/call | **Blood 1.52× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 20.5 KiB / **8.2 KiB** | 32.7 KiB / 13.2 KiB | -38% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 16.8 KiB / **7.8 KiB** | 27.2 KiB / 12.3 KiB | -37% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0` (1.04s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.17× faster natively** (`0.205 ms` vs `0.240 ms`) and **Blood is 1.52× faster in WASM32** (-37% `Oz` gz), with `0 unsafe`, `caps: []`, -50% native ELF, and -16% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the Apache License, Version 2.0 (`LICENSE`). See `NOTICE.md` for upstream attributions.
