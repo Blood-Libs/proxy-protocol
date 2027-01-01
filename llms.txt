@@ -1,0 +1,27 @@
+# proxy-protocol (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc HAProxy PROXY Protocol v1 (TCP4/TCP6/UNKNOWN) & v2 binary codec: IPv4/IPv6/Unix, all TLVs, SSL sub-TLVs, CRC-32C, AWS/Azure/GCP & SliceProxyV2Writer
+
+- Version: v0.1.0
+- Package name: proxy_protocol
+- Install: `blood pkg add github:Blood-Libs/proxy-protocol@v0.1.0 --name proxy_protocol`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/proxy-protocol
+- Docs: https://blood-libs.github.io/proxy-protocol/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.205 ms vs Rust 0.240 ms (1.17x Rust/Blood)
+- WASM32: Blood 0.227 ms vs Rust 0.345 ms
+- Native ELF: Blood 155.6 KiB vs Rust 310.7 KiB (-50%)
+- Peak RSS: Blood 1868 KiB vs Rust 2212 KiB (-16%)
+
+## Modules (6 source files, 4277 LOC, 26 pub fn)
+- `error.blood` (131 LOC, 8 pub fn, 1 pub types)
+- `header.blood` (155 LOC, 3 pub fn, 2 pub types)
+- `tlv.blood` (523 LOC, 3 pub fn, 33 pub types)
+- `v1.blood` (894 LOC, 9 pub fn, 6 pub types)
+- `v2.blood` (475 LOC, 3 pub fn, 13 pub types)
+- `writer.blood` (630 LOC, 0 pub fn, 3 pub types)
